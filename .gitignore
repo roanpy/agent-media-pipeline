@@ -12,3 +12,8 @@ config.json
 cookies.txt
 *.cookies.txt
 cookies.*.txt
+
+# Local runtime and secrets
+!.env.example
+.venv/
+.pytest_cache/
