@@ -2435,10 +2435,7 @@ def command_add_source(args) -> int:
     sources[args.name] = source
     validate_config(config)
     atomic_json(path, config, private=True)
-    display_source = {key: value for key, value in source.items() if key != "apiKeyEnv"}
-    for key in ("url", "urlTemplate"):
-        if key in display_source:
-            display_source[key] = redacted_source(display_source[key])
+    display_source = {"type": source["type"], "enabled": True}
     print(json.dumps({"saved": args.name, "config": redacted_path(path), "source": display_source}, ensure_ascii=False, indent=2))
     return 0
 

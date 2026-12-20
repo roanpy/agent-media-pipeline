@@ -1816,8 +1816,8 @@ def main():
             added_web_payload = json.loads(added_web.stdout)
             assert added_web_payload["saved"] == "public_web"
             assert added_web_payload["config"] == "<redacted>"
-            assert added_web_payload["source"]["urlTemplate"] == "https://example.test/…"
-            assert str(source_cfg) not in added_web.stdout and "?q=" not in added_web.stdout
+            assert added_web_payload["source"] == {"type": "web", "enabled": True}
+            assert str(source_cfg) not in added_web.stdout and "example.test" not in added_web.stdout
             assert stat.S_IMODE(source_cfg.stat().st_mode) == 0o600
             listed = json.loads(run([sys.executable, str(SCRIPT), "sources"], env=source_env).stdout)
             assert listed["sources"]["public_web"]["urlTemplate"].endswith("{query}")
@@ -1826,7 +1826,7 @@ def main():
             indexer_payload = json.loads(added_indexer.stdout)
             assert "apiKeyEnv" not in indexer_payload["source"]
             assert private_api_env not in added_indexer.stdout and str(source_cfg) not in added_indexer.stdout
-            assert indexer_payload["source"]["url"] == "https://example.test/…"
+            assert indexer_payload["source"] == {"type": "torznab", "enabled": True}
             assert json.loads(source_cfg.read_text(encoding="utf-8"))["searchSources"]["private_indexer"]["apiKeyEnv"] == private_api_env
             duplicate = run([sys.executable, str(SCRIPT), "add-source", "public_web", "https://example.test/find?q={query}", "--type", "web"], env=source_env, expect=1)
             assert "--replace" in duplicate.stderr
