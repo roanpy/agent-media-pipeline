@@ -1079,7 +1079,23 @@ def assert_path_and_naming_guards(module, root: Path):
 
 
 def assert_doctor_contract(module, data: dict):
-    data = {**data, "targets": {}, "searchSources": {}, "metadata": {"provider": "tmdb", "apiKeyEnv": "DOCTOR_TEST_KEY"}}
+    assert module.redacted_source("https://private-user:private-password@example.test/api?token=private-token") == "https://example.test/…"
+    private_config_path = "/Users/private/doctor/config.json"
+    private_tool_path = "/Users/private/tools/ffmpeg"
+    private_target_path = "/Users/private/media/library"
+    private_environment_target = "/Users/private/media/environment-target"
+    private_api_env = "DOCTOR_PRIVATE_API_ENV"
+    data = {
+        **data,
+        "targets": {"private-library": {"path": private_target_path}},
+        "searchSources": {
+            "private-indexer": {
+                "type": "torznab", "enabled": True, "url": "http://127.0.0.1:1/torznab/api",
+                "apiKeyEnv": private_api_env,
+            },
+        },
+        "metadata": {"provider": "tmdb", "apiKeyEnv": "DOCTOR_TEST_KEY"},
+    }
     secret = "doctor-private-test-value"
 
     def fake_tool(command, **_kwargs):
@@ -1091,14 +1107,24 @@ def assert_doctor_contract(module, data: dict):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             code = module.command_doctor(module.parser().parse_args(["doctor", *flags]))
-        assert secret not in output.getvalue()
+        rendered = output.getvalue()
+        for private_value in (
+            secret, "/Users/private/", private_config_path, private_tool_path, private_target_path, private_environment_target,
+            private_api_env, "DOCTOR_TEST_KEY", "MEDIA_DOWNLOADER_OFFLINE",
+        ):
+            assert private_value not in rendered, (private_value, rendered)
         return code, {item["name"]: item for item in json.loads(output.getvalue())["checks"]}
 
-    with patch.dict(os.environ, {"DOCTOR_TEST_KEY": secret}, clear=True), patch.object(module, "load_config", return_value=data), patch.object(module.shutil, "which", side_effect=lambda tool: f"/mock/{tool}"), patch.object(module.subprocess, "run", side_effect=fake_tool), patch.object(module, "http_open") as http:
+    with patch.dict(os.environ, {
+        "DOCTOR_TEST_KEY": secret,
+        private_api_env: "indexer-secret",
+        "MEDIA_DOWNLOADER_TARGET_DIR": private_environment_target,
+    }, clear=True), patch.object(module, "load_config", return_value=data), patch.object(module, "config_file", return_value=Path(private_config_path)), patch.object(module, "ffmpeg_binary", return_value=private_tool_path), patch.object(module, "require_target_root"), patch.object(module, "_doctor_torznab_caps"), patch.object(module.shutil, "which", side_effect=lambda tool: f"/Users/private/tools/{tool}"), patch.object(module.subprocess, "run", side_effect=fake_tool), patch.object(module, "http_open") as http:
         code, checks = doctor("--cookies", "chrome")
         http.assert_not_called()
         assert code == 0 and checks["runtime:deno"]["status"] == checks["yt-dlp:ejs"]["status"] == "ok"
         assert checks["cookies"]["status"] == "unverified"
+        assert checks["search:private-indexer"]["detail"] == "configured; authentication unverified"
         with patch.object(module.shutil, "which", side_effect=lambda tool: f"/mock/{tool}" if tool in {"ffmpeg", "ffprobe"} else None):
             code, checks = doctor()
             assert code == 0 and checks["deno"]["status"] == "optional-missing"
@@ -1126,6 +1152,9 @@ def assert_doctor_contract(module, data: dict):
         data["metadata"]["provider"] = "none"
         doctor("--online")
         http.assert_not_called()
+        with patch.object(module, "ffmpeg_binary", side_effect=RuntimeError(f"MEDIA_DOWNLOADER_FFMPEG invalid: {private_tool_path}")):
+            code, checks = doctor()
+            assert code == 1 and checks["ffmpeg"]["status"] == "error"
 
 
 def assert_xml_character_guards(module, root: Path):
@@ -1705,10 +1734,12 @@ def main():
             insecure_cfg.chmod(0o644)
             insecure_doctor = run([sys.executable, str(SCRIPT), "doctor"], env={**env, "MEDIA_DOWNLOADER_CONFIG": str(insecure_cfg)}, expect=1)
             assert "配置文件" in insecure_doctor.stderr and "组/其他权限" in insecure_doctor.stderr
+            assert str(insecure_cfg) not in insecure_doctor.stderr
             linked_cfg = root / "linked-config.json"
             linked_cfg.symlink_to(cfg)
             linked_doctor = run([sys.executable, str(SCRIPT), "doctor"], env={**env, "MEDIA_DOWNLOADER_CONFIG": str(linked_cfg)}, expect=1)
             assert "配置文件无法安全读取" in linked_doctor.stderr
+            assert str(linked_cfg) not in linked_doctor.stderr and str(cfg) not in linked_doctor.stderr
 
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
@@ -1739,6 +1770,7 @@ def main():
             insecure_cookie.chmod(0o644)
             cookie_result = run([sys.executable, str(SCRIPT), "doctor", "--cookies", str(insecure_cookie)], env=env, expect=1)
             assert "cookies" in cookie_result.stderr
+            assert str(insecure_cookie) not in cookie_result.stderr
             invalid_retries = json.loads(cfg.read_text(encoding="utf-8"))
             invalid_retries["downloadRetries"] = 1.5
             invalid_retries_cfg = root / "invalid-retries.json"
@@ -1781,17 +1813,30 @@ def main():
             write_config(source_cfg, json.loads(cfg.read_text(encoding="utf-8")))
             source_env = {**env, "MEDIA_DOWNLOADER_CONFIG": str(source_cfg)}
             added_web = run([sys.executable, str(SCRIPT), "add-source", "public_web", "https://example.test/search?q={query}", "--type", "web"], env=source_env)
-            assert json.loads(added_web.stdout)["saved"] == "public_web"
+            added_web_payload = json.loads(added_web.stdout)
+            assert added_web_payload["saved"] == "public_web"
+            assert added_web_payload["config"] == "<redacted>"
+            assert added_web_payload["source"]["urlTemplate"] == "https://example.test/…"
+            assert str(source_cfg) not in added_web.stdout and "?q=" not in added_web.stdout
             assert stat.S_IMODE(source_cfg.stat().st_mode) == 0o600
             listed = json.loads(run([sys.executable, str(SCRIPT), "sources"], env=source_env).stdout)
             assert listed["sources"]["public_web"]["urlTemplate"].endswith("{query}")
+            private_api_env = "PRIVATE_INDEXER_KEY_NAME"
+            added_indexer = run([sys.executable, str(SCRIPT), "add-source", "private_indexer", "https://example.test/torznab/api", "--type", "torznab", "--api-key-env", private_api_env], env=source_env)
+            indexer_payload = json.loads(added_indexer.stdout)
+            assert "apiKeyEnv" not in indexer_payload["source"]
+            assert private_api_env not in added_indexer.stdout and str(source_cfg) not in added_indexer.stdout
+            assert indexer_payload["source"]["url"] == "https://example.test/…"
+            assert json.loads(source_cfg.read_text(encoding="utf-8"))["searchSources"]["private_indexer"]["apiKeyEnv"] == private_api_env
             duplicate = run([sys.executable, str(SCRIPT), "add-source", "public_web", "https://example.test/find?q={query}", "--type", "web"], env=source_env, expect=1)
             assert "--replace" in duplicate.stderr
             secret_url = run([sys.executable, str(SCRIPT), "add-source", "unsafe", "https://example.test/api?apikey=secret", "--type", "torznab"], env=source_env, expect=1)
-            assert "不得内嵌" in secret_url.stderr
+            assert "不得内嵌" in secret_url.stderr and "secret" not in secret_url.stderr
             for index, key in enumerate(("access_token", "auth_token", "password", "client_secret", "X-Amz-Signature"), start=1):
                 secret_url = run([sys.executable, str(SCRIPT), "add-source", f"unsafe{index}", f"https://example.test/api?{key}=secret", "--type", "torznab"], env=source_env, expect=1)
-                assert "不得内嵌" in secret_url.stderr
+                assert "不得内嵌" in secret_url.stderr and key not in secret_url.stderr and "secret" not in secret_url.stderr
+            userinfo_url = run([sys.executable, str(SCRIPT), "add-source", "unsafe_userinfo", "https://private-user:private-password@example.test/api", "--type", "web"], env=source_env, expect=1)
+            assert "private-user" not in userinfo_url.stderr and "private-password" not in userinfo_url.stderr
 
             broken_work = json.loads(cfg.read_text(encoding="utf-8"))
             broken_work["baseDir"] = "/"
@@ -1953,11 +1998,11 @@ for index, title in enumerate(("开端", "相逢", "归途"), 1):
             artwork_env = {**env, "MEDIA_DOWNLOADER_CONFIG": str(artwork_cfg)}
             artwork_env.pop("UNSET_TEST_TMDB_KEY", None)
             downgraded = run([sys.executable, str(SCRIPT), "adopt", "降级剧", str(root / "source" / "Example.S02E03.mkv"), "--type", "tv", "--target", "tv", "--offline"], env=artwork_env)
-            assert "降级" in downgraded.stderr
+            assert "降级" in downgraded.stderr and "UNSET_TEST_TMDB_KEY" not in downgraded.stderr
             assert (root / "tv" / "降级剧" / "Season 02" / "降级剧 - S02E03.mp4").is_file()
             offline_key_env = {**artwork_env, "UNSET_TEST_TMDB_KEY": "present"}
             offline_key = run([sys.executable, str(SCRIPT), "adopt", "离线有 Key", str(root / "source" / "Film.mkv"), "--type", "movie", "--target", "movie", "--offline"], env=offline_key_env)
-            assert "离线模式" in offline_key.stderr
+            assert "离线模式" in offline_key.stderr and "UNSET_TEST_TMDB_KEY" not in offline_key.stderr
             assert (root / "movie" / "离线有 Key" / "离线有 Key.mp4").is_file()
 
             # requireArtwork 且无任何海报来源（无 --metadata 海报、payload 也无约定图片）时必须在
