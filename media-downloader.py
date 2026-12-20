@@ -377,6 +377,15 @@ def load_config() -> dict:
     return data
 
 
+def load_diagnostic_config() -> dict:
+    """Load config for commands whose CLI diagnostics must not expose local paths."""
+    try:
+        return load_config()
+    except (OSError, RuntimeError, ValueError) as exc:
+        message = str(exc).replace(str(config_file()), "<redacted>")
+        raise RuntimeError(message) from exc
+
+
 def validate_public_source_url(value: str, *, template: bool = False) -> str:
     parsed = urllib.parse.urlsplit(value.replace("{query}", "test") if template else value)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
@@ -989,7 +998,7 @@ def build_context(config: dict, args, source: str) -> dict:
         key_env = str(metadata_config.get("apiKeyEnv", "TMDB_API_KEY"))
         if offline or not os.environ.get(key_env):
             metadata_config["requireArtwork"] = False
-            reason = "离线模式" if offline else f"未配置 {key_env}"
+            reason = "离线模式" if offline else "未配置元数据 API 凭据"
             print(f"警告: {reason}，requireArtwork 降级为海报可选", file=sys.stderr)
     canonical = canonical_name(metadata.get("title") or title, metadata.get("year"))
     naming_name, naming = select_naming(config, profile, args.media_type, args.naming)
@@ -1303,6 +1312,10 @@ def redacted_source(source: str) -> str:
         netloc = f"{host}:{parsed.port}" if parsed.port else host
         return f"{parsed.scheme}://{netloc}/…"
     return str(Path(source).expanduser())
+
+
+def redacted_path(path: str | os.PathLike | None) -> str:
+    return "<redacted>" if path else ""
 
 
 # macOS 路径总长通常上限 1024 字节、单个组件上限 255 字节；两者都要检查，
@@ -2398,8 +2411,8 @@ def wait_for_track_review(ctx: dict, inventories: list[dict], seconds: int) -> d
 def command_add_source(args) -> int:
     path = config_file()
     if not path.is_file():
-        raise RuntimeError(f"配置不存在: {path}；请先复制 config.example.json")
-    config = load_config()
+        raise RuntimeError("配置不存在；请先复制 config.example.json")
+    config = load_diagnostic_config()
     sources = config.setdefault("searchSources", {})
     if args.name in sources and not args.replace:
         raise RuntimeError(f"搜索源已存在: {args.name}；确认替换后使用 --replace")
@@ -2422,7 +2435,8 @@ def command_add_source(args) -> int:
     sources[args.name] = source
     validate_config(config)
     atomic_json(path, config, private=True)
-    print(json.dumps({"saved": args.name, "config": str(path), "source": source}, ensure_ascii=False, indent=2))
+    display_source = {"type": source["type"], "enabled": True}
+    print(json.dumps({"saved": args.name, "config": redacted_path(path), "source": display_source}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -4342,22 +4356,22 @@ def _doctor_error(exc: Exception) -> str:
 
 
 def command_doctor(args) -> int:
-    config = load_config()
+    config = load_diagnostic_config()
     checks = []
     selected_ffmpeg = None
     for tool, required in (("ffmpeg", True), ("ffprobe", True), ("aria2c", False), ("yt-dlp", False), ("deno", False)):
         if tool == "ffmpeg":
             try:
                 location = ffmpeg_binary()
-            except RuntimeError as exc:
+            except RuntimeError:
                 location = None
-                checks.append({"name": "ffmpeg", "status": "error", "path": os.environ.get("MEDIA_DOWNLOADER_FFMPEG", ""), "detail": str(exc)})
+                checks.append({"name": "ffmpeg", "status": "error", "path": redacted_path(os.environ.get("MEDIA_DOWNLOADER_FFMPEG")), "detail": "FFmpeg unavailable; check its local configuration"})
             selected_ffmpeg = location
         else:
             location = shutil.which(tool)
         if tool == "ffmpeg" and checks and checks[-1].get("name") == "ffmpeg":
             continue
-        item = {"name": tool, "status": "ok" if location else ("error" if required else "optional-missing"), "path": location or ""}
+        item = {"name": tool, "status": "ok" if location else ("error" if required else "optional-missing"), "path": redacted_path(location)}
         if location:
             version_command = [tool, "--version"] if tool != "ffmpeg" and tool != "ffprobe" else [tool, "-version"]
             version_command[0] = location
@@ -4378,11 +4392,11 @@ def command_doctor(args) -> int:
             if burn_ffmpeg == selected_ffmpeg:
                 subtitle_filter_detail = "subtitles/libass filter available in the default FFmpeg"
             else:
-                subtitle_filter_detail = f"auto-selected {burn_ffmpeg} (default ffmpeg lacks libass/subtitles)"
-        except RuntimeError as exc:
+                subtitle_filter_detail = "subtitles/libass filter available in an alternate FFmpeg (default FFmpeg lacks it)"
+        except RuntimeError:
             subtitle_filter_status = "optional-missing"
-            subtitle_filter_detail = str(exc)
-    checks.append({"name": "ffmpeg:subtitles", "status": subtitle_filter_status, "path": burn_ffmpeg or selected_ffmpeg or "", "detail": subtitle_filter_detail})
+            subtitle_filter_detail = "subtitles/libass filter unavailable; check local FFmpeg configuration"
+    checks.append({"name": "ffmpeg:subtitles", "status": subtitle_filter_status, "path": redacted_path(burn_ffmpeg or selected_ffmpeg), "detail": subtitle_filter_detail})
     if shutil.which("yt-dlp"):
         # No URL is supplied: this stays offline while allowing yt-dlp to report its own EJS/runtime inventory.
         try:
@@ -4406,7 +4420,12 @@ def command_doctor(args) -> int:
             ejs_item["version"] = ejs_match.group(1)
         checks.append(ejs_item)
     if getattr(args, "cookies", None):
-        ytdlp_auth_args(args.cookies)
+        try:
+            ytdlp_auth_args(args.cookies)
+        except RuntimeError as exc:
+            if "无法安全读取" in str(exc):
+                raise RuntimeError("--cookies 文件无法安全读取") from exc
+            raise
         browser = re.split(r"[+:]", args.cookies, maxsplit=1)[0].casefold()
         checks.append({"name": "cookies", "status": "unverified" if browser in YTDLP_BROWSERS else "ok", "detail": "browser login is unverified" if browser in YTDLP_BROWSERS else "private cookies file validated"})
     base_root = resolve_path(os.environ.get("MEDIA_DOWNLOADER_BASE_DIR") or config.get("baseDir") or (SKILL_DIR / "work"))
@@ -4417,7 +4436,7 @@ def command_doctor(args) -> int:
             status = "ok"
         except RuntimeError:
             status = "error"
-        checks.append({"name": name, "status": status, "path": str(path)})
+        checks.append({"name": name, "status": status, "path": redacted_path(path)})
     download_root = configured_download_root(config)
     if download_root is not None:
         try:
@@ -4425,7 +4444,7 @@ def command_doctor(args) -> int:
             status = "ok"
         except RuntimeError:
             status = "unavailable"
-        checks.append({"name": "download:output", "status": status, "path": str(download_root)})
+        checks.append({"name": "download:output", "status": status, "path": redacted_path(download_root)})
     bt_stop_timeout = int(config.get("btStopTimeoutSeconds", 600))
     if bt_stop_timeout > 3600:
         checks.append({"name": "download:bt-stop-timeout", "status": "warning", "detail": f"btStopTimeoutSeconds={bt_stop_timeout} 过长，建议 900-1800；超时前 aria2 不会放弃没有流量的 BT/磁力任务"})
@@ -4437,7 +4456,7 @@ def command_doctor(args) -> int:
             status = "ok"
         except RuntimeError:
             status = "unavailable"
-        checks.append({"name": f"target:{name}", "status": status, "path": str(path)})
+        checks.append({"name": f"target:{name}", "status": status, "path": redacted_path(path)})
     if os.environ.get("MEDIA_DOWNLOADER_TARGET_DIR"):
         path = resolve_path(os.environ["MEDIA_DOWNLOADER_TARGET_DIR"])
         try:
@@ -4445,17 +4464,19 @@ def command_doctor(args) -> int:
             status = "ok"
         except RuntimeError:
             status = "unavailable"
-        checks.append({"name": "target:environment", "status": status, "path": str(path)})
+        checks.append({"name": "target:environment", "status": status, "path": redacted_path(path)})
     for name, source in (config.get("searchSources", {}) or {}).items():
         if isinstance(source, dict) and source.get("type") in {"jackett", "torznab"} and source.get("enabled", True):
             env_name = str(source.get("apiKeyEnv", "JACKETT_API_KEY"))
-            checks.append({"name": f"search:{name}", "status": "ok" if os.environ.get(env_name) else "optional-missing", "detail": (f"configured; authentication unverified; env={env_name}" if os.environ.get(env_name) else env_name)})
+            configured = bool(os.environ.get(env_name))
+            checks.append({"name": f"search:{name}", "status": "ok" if configured else "optional-missing", "detail": "configured; authentication unverified" if configured else "credential not configured"})
     metadata = config.get("metadata", {})
     if metadata.get("provider") == "tmdb":
         env_name = str(metadata.get("apiKeyEnv", "TMDB_API_KEY"))
-        checks.append({"name": "metadata:tmdb", "status": "ok" if os.environ.get(env_name) else "optional-missing", "detail": (f"configured; authentication unverified; env={env_name}" if os.environ.get(env_name) else env_name)})
+        configured = bool(os.environ.get(env_name))
+        checks.append({"name": "metadata:tmdb", "status": "ok" if configured else "optional-missing", "detail": "configured; authentication unverified" if configured else "credential not configured"})
     if getattr(args, "online", False) and os.environ.get("MEDIA_DOWNLOADER_OFFLINE") == "1":
-        checks.append({"name": "online", "status": "skipped", "detail": "MEDIA_DOWNLOADER_OFFLINE=1"})
+        checks.append({"name": "online", "status": "skipped", "detail": "offline mode enabled"})
     elif getattr(args, "online", False):
         metadata = config.get("metadata", {})
         if metadata.get("provider") == "tmdb":
@@ -4472,20 +4493,20 @@ def command_doctor(args) -> int:
                 except Exception as exc:
                     checks.append({"name": "online:tmdb", "status": "error", "detail": _doctor_error(exc)})
             else:
-                checks.append({"name": "online:tmdb", "status": "optional-missing", "detail": env_name})
+                checks.append({"name": "online:tmdb", "status": "optional-missing", "detail": "credential not configured"})
         for name, source in (config.get("searchSources", {}) or {}).items():
             if not isinstance(source, dict) or source.get("type") not in {"jackett", "torznab"} or not source.get("enabled", True):
                 continue
             env_name = str(source.get("apiKeyEnv", "JACKETT_API_KEY"))
             if not os.environ.get(env_name):
-                checks.append({"name": f"online:search:{name}", "status": "optional-missing", "detail": env_name})
+                checks.append({"name": f"online:search:{name}", "status": "optional-missing", "detail": "credential not configured"})
                 continue
             try:
                 _doctor_torznab_caps(name, source)
                 checks.append({"name": f"online:search:{name}", "status": "ok", "detail": "caps validated"})
             except Exception as exc:
                 checks.append({"name": f"online:search:{name}", "status": "error", "detail": _doctor_error(exc)})
-    print(json.dumps({"version": VERSION, "configSchemaVersion": CONFIG_SCHEMA_VERSION, "config": str(config_file()), "ffmpeg": selected_ffmpeg or "", "checks": checks}, ensure_ascii=False, indent=2))
+    print(json.dumps({"version": VERSION, "configSchemaVersion": CONFIG_SCHEMA_VERSION, "config": redacted_path(config_file()), "ffmpeg": redacted_path(selected_ffmpeg), "checks": checks}, ensure_ascii=False, indent=2))
     return 1 if any(item["status"] == "error" for item in checks) else 0
 
 
