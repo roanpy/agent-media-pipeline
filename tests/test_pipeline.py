@@ -1697,6 +1697,29 @@ def assert_subs_contract(root: Path):
         assert "subs" in check_names and "subs:tool:opencc" in check_names
 
         # Verify embedded cue extraction cache returns cached text on second call without invoking ffmpeg.
+        # Strategy check: autoAfterProcess=True auto-searches online for movies, local-only for TV unless --sub-auto explicit.
+        seen_offline_calls = []
+        orig_process_video = module.subs_process_video
+        orig_status_update = module.status_update
+        orig_log_fn = module.log
+        module.subs_process_video = lambda cfg, vp, **kw: (seen_offline_calls.append(kw.get("offline")) or {"action": "skipped_existing", "reason": "test"})
+        module.status_update = lambda *a, **kw: None
+        module.log = lambda *a, **kw: None
+        try:
+            fake_plan = [{"source": ep1, "output": subs_dir / "out.mp4", "season": 1, "episode": 1}]
+            auto_cfg = {"subs": {"enabled": True, "autoAfterProcess": True, "autoMovieOnline": True, "autoTvOnline": False}}
+            fake_args = type("A", (), {"sub_auto": False, "subs_providers": None, "subs_exclude": None, "subs_allow_mt": False, "subs_allow_upgrade_from_mt": False, "subs_dry_run": False, "offline": False})()
+            module.subs_pipeline_hook({"config": auto_cfg, "mediaType": "movie", "metadata": {}, "id": "t1"}, fake_plan, fake_args)
+            module.subs_pipeline_hook({"config": auto_cfg, "mediaType": "tv", "metadata": {}, "id": "t2"}, fake_plan, fake_args)
+            # Explicit --sub-auto on TV enables online on demand.
+            explicit_tv_args = type("B", (), {"sub_auto": True, "subs_providers": None, "subs_exclude": None, "subs_allow_mt": False, "subs_allow_upgrade_from_mt": False, "subs_dry_run": False, "offline": False})()
+            module.subs_pipeline_hook({"config": auto_cfg, "mediaType": "tv", "metadata": {}, "id": "t3"}, fake_plan, explicit_tv_args)
+            assert seen_offline_calls == [False, True, False], seen_offline_calls
+        finally:
+            module.subs_process_video = orig_process_video
+            module.status_update = orig_status_update
+            module.log = orig_log_fn
+
         cache_test_source = subs_dir / "CacheTarget.mkv"
         shutil.copy2(ep1, cache_test_source)
         module._SUBS_TLS.state_dir = str(subs_dir / "cue-cache-state")
@@ -1953,7 +1976,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.5.3 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.5.4 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2438,7 +2461,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.5.3"
+            assert doctor_payload["version"] == "0.5.4"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -2576,7 +2599,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.5.3" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.5.4" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

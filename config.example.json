@@ -143,6 +143,8 @@
   "subs": {
     "enabled": false,
     "autoAfterProcess": false,
+    "autoMovieOnline": true,
+    "autoTvOnline": false,
     "outputFormats": [
       "bilingual_ass"
     ],

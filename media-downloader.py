@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.5.3"
+VERSION = "0.5.4"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -3805,6 +3805,8 @@ def default_subs_config() -> dict:
     return {
         "enabled": False,
         "autoAfterProcess": False,
+        "autoMovieOnline": True,
+        "autoTvOnline": False,
         "outputFormats": ["bilingual_ass"],
         "languageTagStyle": "zh",
         "secondaryLanguageTag": "zh-Hans",
@@ -3875,7 +3877,7 @@ def subs_manual_path(config: dict) -> Path:
 def validate_subs_config(subs: dict) -> None:
     if not isinstance(subs, dict):
         raise RuntimeError("subs 必须是对象")
-    for key in ("enabled", "autoAfterProcess", "noClobber", "allowUpgradeFromMt", "allowMt", "acceptZhTw", "strict", "allowExternalAligner"):
+    for key in ("enabled", "autoAfterProcess", "autoMovieOnline", "autoTvOnline", "noClobber", "allowUpgradeFromMt", "allowMt", "acceptZhTw", "strict", "allowExternalAligner"):
         if key in subs and not isinstance(subs[key], bool):
             raise RuntimeError(f"subs.{key} 必须是布尔值")
     formats = subs.get("outputFormats", ["bilingual_ass"])
@@ -6625,19 +6627,27 @@ def command_subs(args) -> int:
 
 def subs_pipeline_hook(ctx: dict, plans: list[dict], args) -> None:
     settings = subs_settings(ctx["config"])
-    requested = bool(getattr(args, "sub_auto", False) or settings.get("autoAfterProcess"))
+    explicit_flag = bool(getattr(args, "sub_auto", False))
+    auto_enabled = bool(settings.get("autoAfterProcess", False) and settings.get("enabled", False))
+    requested = explicit_flag or auto_enabled
     if not requested:
-        return
-    if not settings.get("enabled", False) and not getattr(args, "sub_auto", False):
         return
     providers_filter = [part.strip() for part in (getattr(args, "subs_providers", None) or "").split(",") if part.strip()] or None
     exclude = {part.strip() for part in (getattr(args, "subs_exclude", None) or "").split(",") if part.strip()}
     summary = []
     strict = bool(settings.get("strict", False))
+    # Strategy: movies auto-search online by default; TV only uses local sources automatically
+    # unless --sub-auto was explicitly requested for this run (on-demand) or autoTvOnline is enabled.
+    online_allowed = explicit_flag or (
+        bool(settings.get("autoMovieOnline", True)) if ctx["mediaType"] == "movie" else bool(settings.get("autoTvOnline", False))
+    )
     for plan in plans:
         output = plan.get("output")
         if not output:
             continue
+        if not online_allowed and not providers_filter:
+            # Still run local cache/drop-in matching with offline=True (never touches online providers).
+            pass
         try:
             result = subs_process_video(
                 ctx["config"], Path(plan["source"]), target_video=Path(output),
@@ -6647,21 +6657,22 @@ def subs_pipeline_hook(ctx: dict, plans: list[dict], args) -> None:
                 allow_mt_override=True if getattr(args, "subs_allow_mt", False) else None,
                 allow_upgrade_override=True if getattr(args, "subs_allow_upgrade_from_mt", False) else None,
                 dry_run=bool(getattr(args, "subs_dry_run", False)),
-                offline=bool(args.offline or os.environ.get("MEDIA_DOWNLOADER_OFFLINE") == "1"),
+                offline=bool(args.offline or os.environ.get("MEDIA_DOWNLOADER_OFFLINE") == "1") or not online_allowed,
             )
             summary.append({
                 "source": Path(plan["source"]).name,
                 "action": result.get("action"),
                 "provider": result.get("provider"),
                 "reason": result.get("reason") or result.get("manualRequiredReason") or result.get("conflict"),
+                "mode": "online" if online_allowed else "local_only",
             })
-            log(ctx, f"字幕处理: {plan['source'].name} -> {result.get('action')} ({result.get('provider') or result.get('reason') or ''})")
+            log(ctx, f"字幕处理[{ '联网' if online_allowed else '仅本地缓存' }]: {Path(plan['source']).name} -> {result.get('action')} ({result.get('provider') or result.get('reason') or ''})")
         except Exception as exc:
             if strict:
                 raise
             message = subs_redact_secrets(str(exc))[:200]
             summary.append({"source": Path(plan["source"]).name, "action": "manual_required", "error": message})
-            log(ctx, f"字幕补全未完成（不阻塞视频交付）: {plan['source'].name} - {message}")
+            log(ctx, f"字幕补全未完成（不阻塞视频交付）: {Path(plan['source']).name} - {message}")
     ctx["subsStatus"] = summary
     status_update(ctx["id"], subsStatus=summary)
 

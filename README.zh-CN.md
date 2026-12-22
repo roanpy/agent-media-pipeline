@@ -191,6 +191,8 @@ yt-dlp 来源不写 `--format` 时选择最佳可用流；需要限制质量时�
 
 配额与大文件性能保护规则：
 
+- **电影默认自动补、电视剧按需补（两者都先查已有字幕）**：开启 `subs.enabled: true` 与 `subs.autoAfterProcess: true` 后，`ingest`/`adopt`/`organize` 在转码/整理完成后、归档前会自动检查字幕。**无论电影还是电视剧，都优先检查内嵌轨和旁边已有的外挂字幕**：只要已有完整、非 forced 的中文字幕轨就直接保留（`skipped_existing`），绝不联网搜索、不重复下载也不覆盖（`noClobber`）。确认缺中文字幕时，电影默认自动去联网字幕源搜索（`autoMovieOnline: true`）；电视剧默认只查本地缓存和 `dropInDir`（`autoTvOnline: false`），不消耗联网字幕源的下载配额。想给某部电视剧临时开启联网搜索时，在该次命令加 `--sub-auto` 即可。
+
 - **免费搜索与下载配额分开**：`dailyBudget` 只限制真实的字幕下载调用（`dailyDownloadCount` 单独计数），免费搜索不占用下载配额。对有 `dailyBudget` 的源（例如免费 OpenSubtitles 每天 5 次），单轮**默认最多只下载 `maxDownloadsPerRun` 个候选（默认 1）**，一个合格即停止，剩余额度留给后续或人工选择。`--dry-run` **绝不调用下载接口**，只发免费搜索请求并返回 `search_hit_dry_run` 候选清单。OpenSubtitles 的 `userAgent` 默认使用 `AgentMediaPipeline v0.5.2` 规范格式。
 - **大文件快路径**：先读取并校验几 KB 的外挂字幕，一条合格即直接判定完成，不再扫描 GB 级内嵌字幕。英文参考轨最多只抽一条最佳普通英文轨（跳过 SDH/forced），受 `subs.probeTimeoutSeconds`（默认 `45` 秒）超时保护；超时或抽取失败会写入 24 小时负缓存并降级为片长/自身跨度校验（`referenceBasis: "duration_only"`），绝不让整轮卡死。
 
