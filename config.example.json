@@ -158,6 +158,7 @@
     "autoAfterProcess": false,
     "autoMovieOnline": true,
     "autoTvOnline": false,
+    "allowExternalAligner": false,
     "outputFormats": [
       "bilingual_ass"
     ],

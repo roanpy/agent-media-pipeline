@@ -156,7 +156,8 @@ chmod 600 /private/tmp/source-url
 ./run.sh subs "Show Name" "/path/to/Show.S01E01.mkv" --type tv
 ./run.sh subs "Movie Name" "/path/to/movie.mkv" --type movie --providers local_cache,opensubtitles --exclude subhd
 ./run.sh subs "Show Name" "/path/to/show" --type tv --season 1 --allow-mt --allow-upgrade-from-mt
-./run.sh subs --sweep --target tv-library --type tv --dry-run
+./run.sh subs --sweep "/path/to/library" --type tv --dry-run --report
+./run.sh subs --sweep --root "/path/to/library" --type tv --dry-run --report
 
 # Automatically fill missing Chinese subtitles as part of the main pipeline
 ./run.sh adopt "Show Name" "/path/to/episodes" --type tv --no-transcode --sub-auto --offline

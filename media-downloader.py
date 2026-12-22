@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -4860,27 +4860,34 @@ def subs_build_bilingual_cues(zh_cues: list[dict], en_cues: list[dict] | None) -
     if not en_cues:
         return [{"start": c["start"], "end": c["end"], "text": subs_sanitize_cue_text(c["text"]).replace("\n", "\\N")} for c in zh_cues]
     merged: list[dict] = []
-    for zc in zh_cues:
+    used_en: set[int] = set()
+    for zi, zc in enumerate(zh_cues):
         zh_text = subs_sanitize_cue_text(zc["text"]).replace("\n", "\\N")
-        overlaps = []
+        best_pair: tuple[float, int, dict] | None = None
         for idx, ec in enumerate(en_cues):
+            if idx in used_en:
+                continue
             overlap_start = max(zc["start"], ec["start"])
             overlap_end = min(zc["end"], ec["end"])
-            if overlap_end - overlap_start > 0.05 or (abs(ec["start"] - zc["end"]) <= 0.35):
-                overlaps.append((idx, ec))
-        if overlaps:
-            en_parts = []
-            for idx, ec in overlaps:
-                en_text = subs_sanitize_cue_text(ec["text"]).replace("\n", " ")
-                if en_text and en_text not in en_parts:
-                    en_parts.append(en_text)
-            en_joined = " ".join(en_parts).strip()
-            start = min([zc["start"]] + [ec["start"] for _idx, ec in overlaps])
-            end = max([zc["end"]] + [ec["end"] for _idx, ec in overlaps])
-            text = f"{zh_text}\\N{en_joined}" if en_joined else zh_text
-            merged.append({"start": start, "end": end, "text": text})
+            overlap_dur = max(0.0, overlap_end - overlap_start)
+            start_diff = abs(ec["start"] - zc["start"])
+            # Accept a match only if time overlaps meaningfully, or same-index cue starts within 0.5s.
+            if overlap_dur <= 0.05 and not (idx == zi and start_diff <= 0.5 and abs(ec["start"] - zc["end"]) < 4.0):
+                continue
+            # Prefer same-index cues (avoid pairing cue 1 with a neighboring next cue), then largest overlap, then nearest start.
+            index_penalty = 0.0 if idx == zi else min(0.6, abs(idx - zi) * 0.3)
+            score = (1.0 - index_penalty) + overlap_dur - start_diff * 0.1
+            if best_pair is None or score > best_pair[0]:
+                best_pair = (score, idx, ec)
+        if best_pair is not None:
+            _score, idx, ec = best_pair
+            used_en.add(idx)
+            en_text = subs_sanitize_cue_text(ec["text"]).replace("\n", " ")
+            text = f"{zh_text}\\N{en_text}" if en_text else zh_text
         else:
-            merged.append({"start": zc["start"], "end": zc["end"], "text": zh_text})
+            text = zh_text
+        # Keep the Chinese cue's own time window so merged events never spill into neighboring episodes/dialogue.
+        merged.append({"start": zc["start"], "end": zc["end"], "text": text})
     merged.sort(key=lambda item: (item["start"], item["end"]))
     return merged
 
@@ -7068,7 +7075,7 @@ def command_subs(args) -> int:
     if args.title == "sweep" and not args.sweep:
         args.sweep = getattr(args, "root", None) or args.source or ""
         args.title = None
-    if args.sweep and not args.sweep and getattr(args, "root", None):
+    if (args.sweep == "" or args.sweep is None) and getattr(args, "root", None):
         args.sweep = args.root
     providers_filter = [part.strip() for part in args.sub_providers.split(",") if part.strip()] if args.sub_providers else None
     exclude = {part.strip() for part in args.sub_exclude.split(",") if part.strip()} if args.sub_exclude else set()
@@ -7938,11 +7945,26 @@ def command_doctor(args) -> int:
         if detail:
             item["detail"] = detail
         checks.append(item)
-    checks.append({
+    providers_state_all = read_json(subs_provider_state_path(config), {})
+    providers_state_summary = {}
+    for pname, pcfg in (subs_cfg.get("providers") or {}).items():
+        if not isinstance(pcfg, dict):
+            continue
+        st = providers_state_all.get(pname) or {}
+        providers_state_summary[pname] = {
+            "enabled": bool(pcfg.get("enabled")),
+            "dailyDownloadCount": int(st.get("dailyDownloadCount", 0)),
+            "attemptFailures": int(st.get("attemptFailures", 0)),
+            "lastServerRemaining": st.get("lastServerRemaining"),
+            "coolingDown": float(st.get("disabledUntilEpoch", 0) or 0) > time.time(),
+        }
+    subs_doctor_item = {
         "name": "subs",
         "status": "ok" if subs_cfg.get("enabled") and enabled_subs_providers else ("optional-missing" if subs_cfg.get("enabled") else "disabled"),
         "detail": f"enabled={bool(subs_cfg.get('enabled'))}; activeProviders={len(enabled_subs_providers)}; optionalMissing={','.join(subs_missing_optional) or 'none'}",
-    })
+        "providersState": providers_state_summary,
+    }
+    checks.append(subs_doctor_item)
     bt_stop_timeout = int(config.get("btStopTimeoutSeconds", 600))
     if bt_stop_timeout > 3600:
         checks.append({"name": "download:bt-stop-timeout", "status": "warning", "detail": f"btStopTimeoutSeconds={bt_stop_timeout} 过长，建议 900-1800；超时前 aria2 不会放弃没有流量的 BT/磁力任务"})

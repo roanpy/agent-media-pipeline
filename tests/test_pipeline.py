@@ -1832,7 +1832,7 @@ def assert_subs_contract(root: Path):
         assert imp_bad["results"][0]["action"] == "manual_required"
         assert imp_bad["results"][0].get("agentFallback", {}).get("keywords"), imp_bad
 
-        # --- New P0/P1 regressions for v0.6.0 ---
+        # --- New P0/P1 regressions for v0.6.1 ---
         # 1) 503 failure does NOT increment dailyDownloadCount; only attemptFailures; successful download respects server 'remaining'.
         class CountHandler(http.server.BaseHTTPRequestHandler):
             mode = "fail"
@@ -2032,6 +2032,31 @@ def assert_subs_contract(root: Path):
             sys.executable, str(SCRIPT), "subs", "sweep", "--root", str(subs_dir / "incoming"), "--type", "tv", "--dry-run", "--report", "--offline",
         ], env=subs_env).stdout)
         assert "report" in rep_res and "missingCount" in rep_res["report"] and "byAction" in rep_res["report"], rep_res.get("report")
+        # Also verify `subs --sweep --root <dir>` works (previously failed with 'subs 需要媒体路径').
+        rep_res2 = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "--sweep", "--root", str(subs_dir / "incoming"), "--type", "tv", "--dry-run", "--report", "--offline",
+        ], env=subs_env).stdout)
+        assert rep_res2.get("mode") == "sweep" and "report" in rep_res2, rep_res2
+
+        # Bilingual strict one-to-one pairing: overlapping short English cues must never be concatenated or repeated.
+        zh_12 = [{"start": 10.0 + i * 5.0, "end": 12.5 + i * 5.0, "text": f"中文第{i + 1}句对白"} for i in range(12)]
+        en_12 = [{"start": 10.0 + i * 5.0, "end": 12.0 + i * 5.0, "text": f"(BANGING) Line {i + 1} English text"} for i in range(12)]
+        bi = module.subs_build_bilingual_cues(zh_12, en_12)
+        assert len(bi) == 12, len(bi)
+        for i, cue in enumerate(bi):
+            assert cue["start"] == zh_12[i]["start"] and cue["end"] == zh_12[i]["end"], cue
+            parts = cue["text"].split("\\N")
+            assert len(parts) == 2, cue["text"]
+            assert f"Line {i + 1} English text" in parts[1] and f"Line {i + 2} " not in parts[1], cue["text"]
+        all_en_used = [cue["text"].split("\\N")[1] for cue in bi]
+        assert len(set(all_en_used)) == 12, all_en_used
+
+        # Doctor exposes providersState fields for quota inspection.
+        doc_q = json.loads(run([sys.executable, str(SCRIPT), "doctor"], env=subs_env).stdout)
+        subs_check_item = next(c for c in doc_q["checks"] if c["name"] == "subs")
+        assert "providersState" in subs_check_item, subs_check_item
+        for _pn, _ps in subs_check_item["providersState"].items():
+            assert {"dailyDownloadCount", "attemptFailures", "lastServerRemaining"}.issubset(_ps.keys()), _ps
 
         # Identity triple-gate checks:
         t_target = {"title": "Trust No One: The Hunt for the Crypto King", "year": 2022, "tmdbId": 936000, "imdbId": "tt16494320", "features": {}}
@@ -2373,7 +2398,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.6.0 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.6.1 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2858,7 +2883,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.6.0"
+            assert doctor_payload["version"] == "0.6.1"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -2996,7 +3021,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.6.0" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.6.1" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")
