@@ -5475,6 +5475,8 @@ def subs_search_opensubtitles(config: dict, provider_name: str, provider: dict, 
         query_params["tmdb_id"] = str(target["tmdbId"])
     else:
         query_params["query"] = target["title"]
+    if target.get("year"):
+        query_params["year"] = str(target["year"])
     if target["mediaType"] == "tv":
         query_params["type"] = "episode"
         if target.get("season") is not None:
@@ -5483,15 +5485,22 @@ def subs_search_opensubtitles(config: dict, provider_name: str, provider: dict, 
             query_params["episode_number"] = str(target["episode"])
     else:
         query_params["type"] = "movie"
-    url = f"{base_url}/subtitles?{urllib.parse.urlencode(query_params)}"
-    raw, response_headers, _status = subs_http_request(config, provider_name, provider, url, extra_headers={k: v for k, v in headers.items() if k in {"Api-Key", "Authorization"}}, expected_json=True, persist=persist)
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError("OpenSubtitles 搜索响应 JSON 无效") from exc
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(data, list):
-        return []
+    extra_headers = {k: v for k, v in headers.items() if k in {"Api-Key", "Authorization"}}
+
+    def do_search(params_dict: dict) -> list:
+        url = f"{base_url}/subtitles?{urllib.parse.urlencode(params_dict)}"
+        raw, _rh, _status = subs_http_request(config, provider_name, provider, url, extra_headers=extra_headers, expected_json=True, persist=persist)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("OpenSubtitles 搜索响应 JSON 无效") from exc
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, list) else []
+
+    data = do_search(query_params)
+    if not data and "moviehash" in query_params:
+        fallback_params = {k: v for k, v in query_params.items() if k not in {"moviehash", "moviehash_match"}}
+        data = do_search(fallback_params)
     results = []
     for item in data[:30]:
         attrs = item.get("attributes") if isinstance(item, dict) else None
@@ -5501,13 +5510,13 @@ def subs_search_opensubtitles(config: dict, provider_name: str, provider: dict, 
         file_id = next((entry.get("file_id") for entry in files if isinstance(entry, dict) and entry.get("file_id")), None)
         if not file_id:
             continue
-        release_name = str(attrs.get("release") or attrs.get("files", [{}])[0].get("file_name") or "")
+        release_name = str(attrs.get("release") or (files[0] or {}).get("file_name", "") or "")
         language = str(attrs.get("language", "zh"))
         hearing_impaired = bool(attrs.get("hearing_impaired", False))
         results.append({
             "providerKind": "opensubtitles", "name": release_name or f"os-{file_id}", "releaseName": release_name,
             "kind": "opensubtitles", "fileId": int(file_id), "language": language, "isMt": False,
-            "hearingImpaired": hearing_impaired,
+            "hearingImpaired": hearing_impaired, "downloadCount": attrs.get("download_count") or 0,
         })
     return results
 
@@ -6454,6 +6463,8 @@ def command_subs(args) -> int:
     dry_run = bool(args.dry_run)
     offline = bool(args.offline or os.environ.get("MEDIA_DOWNLOADER_OFFLINE") == "1")
     metadata = metadata_from_file(args.metadata) if getattr(args, "metadata", None) else {}
+    if getattr(args, "year", None) is not None:
+        metadata["year"] = args.year
     if args.sweep:
         root_value = args.sweep
         if not root_value and args.target:
@@ -7445,6 +7456,7 @@ def parser() -> argparse.ArgumentParser:
     subs_parser.add_argument("title", nargs="?", help="Show or movie title")
     subs_parser.add_argument("source", nargs="?", help="Video file or folder to process")
     subs_parser.add_argument("--type", dest="media_type", choices=("tv", "movie"), default="tv")
+    subs_parser.add_argument("--year", type=int)
     subs_parser.add_argument("--season", type=int)
     subs_parser.add_argument("--episode", type=int)
     subs_parser.add_argument("--episode-offset", type=int, default=0)
