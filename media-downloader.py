@@ -5468,7 +5468,7 @@ def subs_search_opensubtitles(config: dict, provider_name: str, provider: dict, 
     file_size = target.get("videoSize")
     if provider.get("preferHash", True) and moviehash and file_size:
         query_params["moviehash"] = moviehash
-        query_params["moviehash_match"] = "true"
+        query_params["moviehash_match"] = "include"
     if target.get("imdbId"):
         query_params["imdb_id"] = str(target["imdbId"]).lstrip("tt")
     elif target.get("tmdbId"):
