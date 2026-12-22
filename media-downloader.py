@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.5.6"
+VERSION = "0.5.7"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -4746,8 +4746,9 @@ def subs_quality_report(candidate_cues: list[dict], reference_cues: list[dict] |
     if reference_seconds > 0:
         coverage = subs_interval_intersection(candidate_intervals, reference_intervals) / reference_seconds
     else:
-        coverage_basis = "self_duration"
-        coverage = min(1.0, dialogue_seconds / max(1.0, duration)) if duration > 0 else 0.0
+        coverage_basis = "duration_span"
+        span_seconds = (candidate_intervals[-1][1] - candidate_intervals[0][0]) if candidate_intervals else 0.0
+        coverage = (span_seconds / duration) if duration > 0 else 0.0
     last_end = max((cue["end"] for cue in candidate_cues), default=0.0)
     first_start = min((cue["start"] for cue in candidate_cues), default=duration)
     end_delta = abs(duration - last_end) if duration > 0 else 0.0
@@ -4755,8 +4756,10 @@ def subs_quality_report(candidate_cues: list[dict], reference_cues: list[dict] |
     if cjk_ratio < float(settings.get("cjkRatioMin", 0.6)) or chinese_lines < 3:
         issues.append(f"cjk_ratio_low:{cjk_ratio:.3f}")
     min_coverage = float(settings.get("coverageMin", 0.8))
-    if not is_mt and coverage < min_coverage:
+    if not is_mt and reference_seconds > 0 and coverage < min_coverage:
         issues.append(f"coverage_low:{coverage:.3f}")
+    elif not is_mt and reference_seconds <= 0 and duration > 0 and coverage < 0.35:
+        issues.append(f"dialogue_span_too_short:{coverage:.3f}")
     elif is_mt and reference_seconds <= 0 and duration > 0 and dialogue_seconds / duration < 0.12:
         issues.append("mt_dialogue_span_too_short")
     max_end_delta = float(settings.get("maxEndDeltaSeconds", 90.0))
