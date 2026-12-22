@@ -1763,6 +1763,13 @@ def assert_subs_contract(root: Path):
             movie_os = subs_dir / "TestMovie2024.mkv"
             make_video(movie_os, seconds=4)
             # Subtitle duration is ~4s; moviehash search stub ignores hash.
+            os_run_dry = json.loads(run([
+                sys.executable, str(SCRIPT), "subs", "TestMovie", str(movie_os), "--type", "movie", "--dry-run",
+            ], env=os_env).stdout)
+            download_calls_after_dry = [h for p, h in os_auth_headers if p.endswith("/download")]
+            assert len(download_calls_after_dry) == 0, "dry-run must never call quota-consuming /download"
+            assert "search_hit_dry_run" in json.dumps(os_run_dry), os_run_dry
+
             os_run = json.loads(run([
                 sys.executable, str(SCRIPT), "subs", "TestMovie", str(movie_os), "--type", "movie",
             ], env=os_env).stdout)
@@ -1774,6 +1781,103 @@ def assert_subs_contract(root: Path):
             download_posts = [h for p, h in os_auth_headers if p.endswith("/download")]
             assert download_posts and download_posts[0].get("Authorization") == "Bearer stub-jwt-token-abcdef"
             assert (movie_os.parent / f"{movie_os.stem}.zh.ass").is_file(), os_run
+
+            # Budget guard: with a failing candidate and dailyBudget=5, maxDownloadsPerRun defaults to 1.
+            budget_downs = []
+
+            class BudgetHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_args):
+                    pass
+
+                def do_GET(self):
+                    body = ("1\n00:00:00,100 --> 00:00:00,800\n字\n\n2\n00:00:01,000 --> 00:00:01,500\n字\n\n3\n00:00:01,800 --> 00:00:02,200\n字\n").encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    self.rfile.read(length)
+                    if self.path.endswith("/download"):
+                        budget_downs.append(self.path)
+                        body = json.dumps({"link": f"http://127.0.0.1:{self.server.server_address[1]}/bad.srt", "file_name": "bad.srt"}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            bg_srv = SubServer(("127.0.0.1", 0), BudgetHandler)
+            bg_th = threading.Thread(target=bg_srv.serve_forever, daemon=True)
+            bg_th.start()
+            try:
+                bg_port = bg_srv.server_address[1]
+                bg_prov = {
+                    "name": "opensubtitles", "enabled": True, "type": "api", "apiFlavor": "opensubtitles",
+                    "baseUrl": f"http://127.0.0.1:{bg_port}", "allowPrivate": True,
+                    "dailyBudget": 5, "rateLimitSeconds": 0,
+                    "auth": {"type": "api_key_header", "authHeader": "Api-Key", "apiKeyEnv": "TEST_BUDGET_KEY"},
+                }
+                bg_env = dict(os_env, TEST_BUDGET_KEY="k", MEDIA_DOWNLOADER_CONFIG=str(write_config(subs_dir / "config-bg.json", {**cfg, "stateDir": str(subs_dir / "bg-state"), "subs": {**cfg["subs"], "providers": {"opensubtitles": bg_prov}, "dropInDir": str(subs_dir / "empty-drop")}})))
+                # Override GET search for bg server via a subclass handler that returns 3 candidates:
+                bg_movie = subs_dir / "BgMovie.mkv"
+                make_video(bg_movie, seconds=4)
+                # Monkeypatch OSHandler behavior on BudgetHandler via dynamic route support
+                orig_bg_get = BudgetHandler.do_GET
+
+                def patched_bg_get(self_h):
+                    if self_h.path.startswith("/subtitles"):
+                        payload = {"data": [{"attributes": {"language": "zh-CN", "release": f"Candidate {i}", "files": [{"file_id": 100 + i, "file_name": f"c{i}.srt"}]}} for i in range(4)]}
+                        raw_p = json.dumps(payload).encode()
+                        self_h.send_response(200)
+                        self_h.send_header("Content-Type", "application/json")
+                        self_h.send_header("Content-Length", str(len(raw_p)))
+                        self_h.end_headers()
+                        self_h.wfile.write(raw_p)
+                        return
+                    orig_bg_get(self_h)
+
+                BudgetHandler.do_GET = patched_bg_get
+                bg_res = json.loads(run([
+                    sys.executable, str(SCRIPT), "subs", "BgMovie", str(bg_movie), "--type", "movie",
+                ], env=bg_env).stdout)
+                assert len(budget_downs) == 1, f"must stop after 1 download with dailyBudget=5, got {len(budget_downs)}"
+                assert "budget_guard_stop" in json.dumps(bg_res)
+            finally:
+                bg_srv.shutdown()
+                bg_srv.server_close()
+
+            # Sidecar-first guarantee: evaluate_existing must not extract embedded tracks when an external complete .zh.ass exists.
+            sidecar_first_video = subs_dir / "sidecar-first.mkv"
+            make_video(sidecar_first_video, seconds=4)
+            (subs_dir / "sidecar-first.zh.ass").write_text(ass_bilingual_text, encoding="utf-8")
+            orig_extract = module.subs_extract_embedded_cues
+            orig_fp = module.ffprobe
+
+            def forbid_extract(*_a, **_kw):
+                raise AssertionError("embedded subtitle extraction must not run when a complete sidecar exists")
+
+            module.subs_extract_embedded_cues = forbid_extract
+            try:
+                inv_sf = {
+                    "durationSeconds": 4.0, "subtitleTracks": [{"codec": "subrip", "language": "chi", "subtitleOrdinal": 0}],
+                    "externalSubtitleFiles": [{
+                        "path": str(subs_dir / "sidecar-first.zh.ass"), "fileName": "sidecar-first.zh.ass",
+                        "extension": "ass", "tracks": [{"codec": "ass", "language": "zh", "forced": False}],
+                    }],
+                    "audioTracks": [], "duration": 4.0,
+                }
+                settings_sf = module.default_subs_config()
+                dec_sf = module.subs_existing_decision({}, sidecar_first_video, inv_sf, settings_sf, subs_dir)
+                assert dec_sf["completeSimplified"], dec_sf
+            finally:
+                module.subs_extract_embedded_cues = orig_extract
+                _ = orig_fp
 
             # Insecure 0644 key file must be rejected by private-input guard.
             key_file.chmod(0o644)
@@ -1797,7 +1901,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.5.1 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.5.2 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2282,7 +2386,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.5.1"
+            assert doctor_payload["version"] == "0.5.2"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -2420,7 +2524,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.5.1" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.5.2" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

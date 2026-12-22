@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -34,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -1835,7 +1836,7 @@ def external_sidecar_files(video_path: Path) -> list[dict]:
     return files
 
 
-def track_inventory_from_info(path: Path, info: dict) -> dict:
+def track_inventory_from_info(path: Path, info: dict, *, probe_sidecars: bool = True) -> dict:
     subtitles = []
     for track in info.get("subtitleTracks", []):
         entry = dict(track)
@@ -1848,8 +1849,10 @@ def track_inventory_from_info(path: Path, info: dict) -> dict:
             entry["fontFallbackSidecar"] = True
         subtitles.append(entry)
     external_files = info.get("externalSubtitleFiles")
-    if external_files is None:
+    if external_files is None and probe_sidecars:
         external_files = external_sidecar_files(path)
+    elif external_files is None:
+        external_files = []
     return {
         "path": str(path.resolve()),
         "durationSeconds": info["duration"],
@@ -3800,6 +3803,8 @@ def default_subs_config() -> dict:
         "fontName": "PingFang SC",
         "fontSize": 52,
         "marginV": 36,
+        "probeTimeoutSeconds": 45,
+        "maxDownloadsPerRun": 1,
         "cjkRatioMin": 0.6,
         "coverageMin": 0.8,
         "maxEndDeltaSeconds": 90.0,
@@ -3867,6 +3872,7 @@ def validate_subs_config(subs: dict) -> None:
         raise RuntimeError("subs.languageTagStyle 必须是 zh、chi、zho 或 zh-CN")
     for key, minimum, maximum in (
         ("fontSize", 1, 300), ("marginV", 0, 1000), ("cooldownSeconds", 1, 864000), ("retries", 0, 5),
+        ("probeTimeoutSeconds", 5, 300), ("maxDownloadsPerRun", 1, 5),
     ):
         if key in subs and (not isinstance(subs[key], int) or isinstance(subs[key], bool) or not minimum <= subs[key] <= maximum):
             raise RuntimeError(f"subs.{key} 超出范围 {minimum}-{maximum}")
@@ -4148,10 +4154,27 @@ def subs_extract_embedded_cues(source: Path, track: dict, work_dir: Path) -> lis
     if cached_text is not None:
         _info, cached_cues = subs_parse_text(cached_text, delivery["extension"])
         return cached_cues
-    target = work_dir / f"embedded-{int(track.get('subtitleOrdinal', track.get('ordinal', 0)))}{delivery['extension']}"
-    command = embedded_subtitle_command(source, target, track, 0)
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
-    if result.returncode != 0 or not target.is_file():
+    if subs_negative_cache_is_fresh(source_stat, cache_key):
+        return []
+    target = work_dir / f"embedded-{ordinal}{delivery['extension']}"
+    timeout_seconds = float(getattr(_SUBS_TLS, "extract_timeout", 45.0))
+    command = [
+        ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+        "-i", str(source), "-map", f"0:s:{ordinal}",
+    ]
+    if delivery["extension"] == ".ass":
+        command += ["-c:s", "ass"]
+    else:
+        command += ["-c:s", delivery["codec"]]
+    command += ["-map_metadata", "-1", "-map_chapters", "-1", str(target)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=max(5.0, timeout_seconds), check=False)
+    except subprocess.TimeoutExpired:
+        target.unlink(missing_ok=True)
+        subs_negative_cache_put(source_stat, cache_key)
+        return []
+    if result.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+        subs_negative_cache_put(source_stat, cache_key)
         return []
     raw = target.read_bytes()
     decoded, _ = subs_decode_bytes(raw)
@@ -4176,17 +4199,48 @@ def subs_sidecar_cues(sidecar: dict) -> list[dict]:
 
 
 def subs_probe_cache_file(config: dict | None = None) -> Path:
+    active_state = getattr(_SUBS_TLS, "state_dir", None)
+    if active_state is not None:
+        return Path(active_state) / "subs" / "probe-cache.json"
     if config is None:
         env_state = os.environ.get("MEDIA_DOWNLOADER_STATE_DIR")
         return (resolve_path(env_state) if env_state else subs_state_dir({"stateDir": ""})).joinpath("subs", "probe-cache.json")
     return subs_state_dir(config) / "probe-cache.json"
 
 
-_SUBS_CACHE_READONLY = False
+_SUBS_TLS = threading.local()
+
+
+def subs_cache_readonly() -> bool:
+    return bool(getattr(_SUBS_TLS, "readonly", False))
+
+
+def subs_negative_cache_is_fresh(source_stat, cache_key: str) -> bool:
+    cache_path = subs_probe_cache_file()
+    try:
+        data = read_json(cache_path, {})
+        entry = data.get("neg:" + cache_key)
+        if isinstance(entry, dict) and time.time() - float(entry.get("savedAt", 0)) < 86400.0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def subs_negative_cache_put(source_stat, cache_key: str) -> None:
+    if subs_cache_readonly():
+        return
+    cache_path = subs_probe_cache_file()
+    try:
+        with json_lock(cache_path):
+            data = read_json(cache_path, {})
+            data["neg:" + cache_key] = {"savedAt": time.time()}
+            atomic_json(cache_path, data, private=True)
+    except OSError:
+        pass
 
 
 def subs_probe_cache_get(source_stat, cache_key: str) -> str | None:
-    # Only cache entries matching exact stat identity; bounded JSON cache written atomically.
     cache_path = subs_probe_cache_file()
     try:
         data = read_json(cache_path, {})
@@ -4194,19 +4248,21 @@ def subs_probe_cache_get(source_stat, cache_key: str) -> str | None:
         return None
     entry = data.get(cache_key)
     if isinstance(entry, dict) and isinstance(entry.get("text"), str):
+        if len(entry["text"]) > 2_000_000:
+            return None
         return entry["text"]
     return None
 
 
 def subs_probe_cache_put(source_stat, cache_key: str, text: str) -> None:
-    if _SUBS_CACHE_READONLY or len(text) > 2_000_000:
+    if subs_cache_readonly() or len(text) > 2_000_000:
         return
     cache_path = subs_probe_cache_file()
     try:
         with json_lock(cache_path):
             data = read_json(cache_path, {})
+            data.pop("neg:" + cache_key, None)
             if len(data) >= 3000 and cache_key not in data:
-                # Evict arbitrary oldest half when full to stay bounded.
                 items = list(data.items())[:1500]
                 data = dict(items)
             data[cache_key] = {"text": text, "savedAt": time.time()}
@@ -4219,30 +4275,68 @@ def subs_inventory_cached(config: dict, video_path: Path) -> dict:
     source_stat = video_path.stat()
     identity = f"inv|{video_path.resolve()}|{source_stat.st_size}|{source_stat.st_mtime_ns}"
     cache_path = subs_state_dir(config) / "inventory-cache.json"
+
+    # Fast external sidecar listing WITHOUT running ffprobe per subtitle file (only 1 stat per same-stem file).
+    prefix = f"{video_path.stem}."
+    sidecar_dir_sig = []
+    sidecars_info = []
+    try:
+        for entry in sorted(os.scandir(video_path.parent), key=lambda e: e.name.casefold()):
+            name = entry.name
+            if not name.startswith(prefix) or name.startswith("."):
+                continue
+            ext = Path(name).suffix.lower()
+            if ext not in SUBTITLE_EXTS:
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            sidecar_dir_sig.append(f"{name}:{st.st_size}:{st.st_mtime_ns}")
+            tags = name[len(prefix):-len(ext)].split(".") if name != prefix + ext.lstrip(".") else []
+            lowered_tags = [t.casefold() for t in tags]
+            forced = "forced" in lowered_tags
+            lang_tag = None
+            for token in reversed(lowered_tags):
+                if SUBS_SUFFIX_TAG_RE.match(token) or token in {"en", "eng"}:
+                    lang_tag = token
+                    break
+            if lang_tag is None:
+                # Check Chinese/TW/HK characters in tag for tags like 简体/繁体/简中/粤语
+                raw_tags = name[len(prefix):-len(ext)]
+                if any(k in raw_tags for k in ("简体", "简中", "国语中字")):
+                    lang_tag = "zh"
+                elif any(k in raw_tags for k in ("繁体", "繁體")):
+                    lang_tag = "zh-TW"
+                elif any(k in raw_tags for k in ("粤语", "粵語")):
+                    lang_tag = "zh-HK"
+                elif any(k in raw_tags for k in ("英文", "英字")) or "English" in raw_tags:
+                    lang_tag = "en"
+            ext_clean = ext.lstrip(".").lower()
+            codec_guess = "subrip" if ext_clean in {"srt", "vtt"} else ("ass" if ext_clean in {"ass", "ssa"} else "bitmap")
+            tracks = [] if codec_guess == "bitmap" else [{"codec": codec_guess, "language": lang_tag or "und", "forced": forced}]
+            sidecars_info.append({
+                "path": str((video_path.parent / name).resolve()), "fileName": name,
+                "suffix": name[len(prefix):], "extension": ext_clean, "sizeBytes": st.st_size,
+                "mtimeNs": st.st_mtime_ns, "tracks": tracks,
+            })
+    except OSError:
+        pass
+    sig_value = "|".join(sidecar_dir_sig)
     try:
         data = read_json(cache_path, {})
         cached = data.get(identity)
-        if isinstance(cached, dict) and cached.get("subtitleTracks") is not None:
-            # Re-scan external sidecars cheaply via directory stat only if sidecar mtimes unchanged:
-            sidecars_match = True
-            for item in cached.get("externalSubtitleFiles", []):
-                sp = Path(item["path"])
-                try:
-                    st = sp.stat()
-                    if st.st_size != item.get("sizeBytes") or st.st_mtime_ns != item.get("mtimeNs"):
-                        sidecars_match = False
-                        break
-                except OSError:
-                    sidecars_match = False
-                    break
-            # Count sidecars currently present to detect additions/deletions.
-            current_sidecars = [p for p in video_path.parent.iterdir() if p.name.startswith(f"{video_path.stem}.") and p.suffix.lower() in SUBTITLE_EXTS] if video_path.parent.is_dir() else []
-            if sidecars_match and len(current_sidecars) == len(cached.get("externalSubtitleFiles", [])):
-                return cached
+        if isinstance(cached, dict) and cached.get("_sidecarSig") == sig_value and cached.get("subtitleTracks") is not None:
+            return cached
     except Exception:
         pass
-    info = track_inventory(video_path)
-    if _SUBS_CACHE_READONLY:
+    base_info = ffprobe(video_path)
+    base_info["externalSubtitleFiles"] = sidecars_info
+    info = track_inventory_from_info(video_path, base_info, probe_sidecars=False)
+    info["_sidecarSig"] = sig_value
+    if subs_cache_readonly():
         return info
     try:
         with json_lock(cache_path):
@@ -4744,6 +4838,8 @@ def subs_redact_secrets(text: str, secrets: list[str] | None = None) -> str:
 
 def subs_provider_headers(provider: dict) -> tuple[dict, list[str]]:
     headers = {"User-Agent": USER_AGENT}
+    if provider.get("userAgent"):
+        headers["User-Agent"] = str(provider["userAgent"])
     secrets: list[str] = []
     auth = provider.get("auth") or {}
     kind = auth.get("type", "none")
@@ -4901,13 +4997,13 @@ def subs_update_provider_state(config: dict, name: str, mutate, *, persist: bool
         return record
 
 
-def subs_provider_precheck(config: dict, name: str, provider: dict, *, persist: bool = True) -> None:
+def subs_provider_precheck(config: dict, name: str, provider: dict, *, persist: bool = True, is_download: bool = False) -> None:
     state = subs_provider_effective_state(config, name)
     now_ts = time.time()
     if float(state.get("disabledUntilEpoch", 0) or 0) > now_ts:
         raise SubsCircuitOpenError(f"provider {name} 熔断冷却中（剩余 {int(state['disabledUntilEpoch'] - now_ts)}s）")
     daily_budget = int(provider.get("dailyBudget", 0) or 0)
-    if daily_budget > 0 and int(state.get("dailyCount", 0)) >= daily_budget:
+    if daily_budget > 0 and is_download and int(state.get("dailyDownloadCount", 0)) >= daily_budget:
         raise SubsCircuitOpenError(f"provider {name} 已达到本日配额 {daily_budget}")
     rate_limit = float(provider.get("rateLimitSeconds", 2.0) or 0)
     elapsed = now_ts - float(state.get("lastRequestEpoch", 0) or 0)
@@ -4915,7 +5011,7 @@ def subs_provider_precheck(config: dict, name: str, provider: dict, *, persist: 
         time.sleep(min(rate_limit - elapsed, 30.0))
 
 
-def subs_http_request(config: dict, name: str, provider: dict, url: str, *, method: str = "GET", body: bytes | None = None, extra_headers: dict | None = None, expected_json: bool = False, timeout: int = 20, persist: bool = True) -> tuple[bytes, dict, int]:
+def subs_http_request(config: dict, name: str, provider: dict, url: str, *, method: str = "GET", body: bytes | None = None, extra_headers: dict | None = None, expected_json: bool = False, timeout: int = 20, persist: bool = True, is_download: bool = False) -> tuple[bytes, dict, int]:
     settings = subs_settings(config)
     allow_private = bool(provider.get("allowPrivate", False)) or os.environ.get("MEDIA_DOWNLOADER_SUBS_ALLOW_PRIVATE") == "1"
     headers, secrets = subs_provider_headers(provider)
@@ -4943,11 +5039,13 @@ def subs_http_request(config: dict, name: str, provider: dict, url: str, *, meth
         except RuntimeError:
             # Fall back to unauthenticated (API-Key only) request if optional account login fails transiently.
             pass
-    subs_provider_precheck(config, name, provider, persist=persist)
+    subs_provider_precheck(config, name, provider, persist=persist, is_download=is_download)
 
     def mark_request(record: dict) -> None:
         record["lastRequestEpoch"] = time.time()
         record["dailyCount"] = int(record.get("dailyCount", 0)) + 1
+        if is_download:
+            record["dailyDownloadCount"] = int(record.get("dailyDownloadCount", 0)) + 1
 
     subs_update_provider_state(config, name, mark_request, persist=persist)
     request = urllib.request.Request(final_url, data=body, headers=headers, method=method)
@@ -4965,13 +5063,13 @@ def subs_http_request(config: dict, name: str, provider: dict, url: str, *, meth
                     if subs_detect_challenge(status, "text/html", payload):
                         raise SubsChallengeError("expected_json_got_html")
                     raise RuntimeError(f"{name} 返回非 JSON 内容")
-                remaining = response.headers.get("X-RateLimit-Remaining") or response.headers.get("X-Quota-Remaining")
+                remaining = (response.headers.get("X-RateLimit-Remaining") or response.headers.get("X-Quota-Remaining")) if is_download else None
                 if remaining is not None and str(remaining).isdigit() and provider.get("dailyBudget"):
-                    # Prefer explicit server-reported remaining budget by advancing local counter when lower.
                     daily_budget = int(provider["dailyBudget"])
                     used_from_header = max(0, daily_budget - int(remaining))
-                    def sync_count(record: dict, used: int = used_from_header) -> None:
-                        record["dailyCount"] = max(int(record.get("dailyCount", 0)), used)
+                    def sync_count(record: dict, used: int = used_from_header, header_rem: int = int(remaining)) -> None:
+                        record["dailyDownloadCount"] = max(int(record.get("dailyDownloadCount", 0)), used)
+                        record["lastServerRemaining"] = header_rem
                     subs_update_provider_state(config, name, sync_count, persist=persist)
                 return payload, dict(response.headers.items()), status
         except urllib.error.HTTPError as exc:
@@ -5419,7 +5517,7 @@ def subs_download_opensubtitles(config: dict, provider_name: str, provider: dict
     body = json.dumps({"file_id": candidate["fileId"]}).encode("utf-8")
     payload, _headers, _status = subs_http_request(
         config, provider_name, provider, f"{base_url}/download", method="POST", body=body,
-        extra_headers={"Content-Type": "application/json"}, expected_json=True, persist=persist,
+        extra_headers={"Content-Type": "application/json"}, expected_json=True, persist=persist, is_download=True,
     )
     try:
         data = json.loads(payload.decode("utf-8"))
@@ -5542,24 +5640,24 @@ def subs_fetch_candidate_material(config: dict, provider_name: str, provider: di
         return out
     if kind == "opensubtitles":
         filename, raw, ext = subs_download_opensubtitles(config, provider_name, provider, candidate, staging, persist=persist)
-        return [(filename, raw, ext, False)]
+        extracted = subs_extract_payload(raw, ext, staging)
+        return [(fn, blob, Path(fn).suffix.lower().lstrip(".") or ext, None) for fn, blob in extracted]
     if kind == "assrt_detail":
         return subs_download_assrt(config, provider_name, provider, candidate, staging, persist=persist)
     if kind == "download_url":
-        raw, headers, _status = subs_http_request(config, provider_name, provider, candidate["downloadUrl"], persist=persist)
+        raw, headers, _status = subs_http_request(config, provider_name, provider, candidate["downloadUrl"], persist=persist, is_download=True)
         ctype = str(headers.get("Content-Type", "")).casefold()
         ext_match = re.search(r'filename\*?=(?:UTF-8\'\'|")?([^";]+)', str(headers.get("Content-Disposition", "")), re.I)
         filename = ext_match.group(1).strip() if ext_match else Path(urllib.parse.urlsplit(candidate["downloadUrl"]).path).name or f"{provider_name}.zip"
         suffix = Path(filename).suffix.lower().lstrip(".")
-        if suffix not in {"srt", "ass", "ssa", "vtt", "zip", "rar", "7z"}:
-            if "zip" in ctype or raw.startswith(b"PK\x03\x04"):
-                suffix = "zip"
-            elif "rar" in ctype or raw.startswith(b"Rar!"):
-                suffix = "rar"
-            elif "7z" in ctype or raw.startswith(b"7z\xbc\xaf"):
-                suffix = "7z"
-            else:
-                suffix = "srt" if "\n" in raw[:4096].decode("utf-8", errors="ignore") and "-->" in raw[:8192].decode("utf-8", errors="ignore") else "ass"
+        if raw.startswith(b"PK\x03\x04") or "zip" in ctype:
+            suffix = "zip"
+        elif raw.startswith(b"Rar!") or "rar" in ctype:
+            suffix = "rar"
+        elif raw.startswith(b"7z\xbc\xaf") or "7z" in ctype:
+            suffix = "7z"
+        elif suffix not in {"srt", "ass", "ssa", "vtt"}:
+            suffix = "srt" if "\n" in raw[:4096].decode("utf-8", errors="ignore") and "-->" in raw[:8192].decode("utf-8", errors="ignore") else "ass"
         is_mt = bool(candidate.get("isMt"))
         extracted = subs_extract_payload(raw, suffix, staging)
         return [(fn, blob, Path(fn).suffix.lower().lstrip(".") or "srt", "true" if is_mt else None) for fn, blob in extracted]
@@ -5580,15 +5678,34 @@ def subs_language_tag(settings: dict, *, secondary: bool = False, is_tw: bool = 
 def subs_existing_decision(config: dict, video_path: Path, inventory: dict, settings: dict, work_dir: Path, *, output_video: Path | None = None) -> dict:
     classified = subs_classify_inventory(inventory)
     duration = float(inventory.get("durationSeconds") or 0.0)
-    reference_cues: list[dict] = []
-    for ref in classified["englishRefs"][:2]:
-        if ref["source"] == "sidecar":
-            reference_cues = subs_sidecar_cues(ref["sidecar"])
-        else:
-            reference_cues = subs_extract_embedded_cues(video_path, ref["track"], work_dir)
-        if len(reference_cues) >= 5:
-            break
-        reference_cues = []
+    reference_cache: dict[str, list[dict]] = {"cues": []}
+    reference_loaded = False
+
+    def get_reference_cues() -> list[dict]:
+        nonlocal reference_loaded
+        if reference_loaded:
+            return reference_cache["cues"]
+        reference_loaded = True
+        # Prefer external English sidecars (microseconds) over scanning multi-GB MKVs.
+        ext_refs = [r for r in classified["englishRefs"] if r["source"] == "sidecar"]
+        emb_refs = [r for r in classified["englishRefs"] if r["source"] == "embedded" and not r["track"].get("forced")]
+        for ref in ext_refs[:1]:
+            cues = subs_sidecar_cues(ref["sidecar"])
+            if len(cues) >= 3:
+                reference_cache["cues"] = cues
+                return cues
+        # Pick ONLY the best single embedded English track (non-SDH, non-forced) to avoid multi-track 14s/GB scans.
+        best_emb = sorted(emb_refs, key=lambda r: (
+            0 if str(r["track"].get("language", "")).casefold() in {"eng", "en"} else 1,
+            1 if re.search(r"(?i)sdh|hearing|hi\b|forced|cc", f"{r['track'].get('title') or ''}") else 0,
+            1 if r["track"].get("default") is False else 0,
+        ))[:1]
+        for ref in best_emb:
+            cues = subs_extract_embedded_cues(video_path, ref["track"], work_dir)
+            if len(cues) >= 3:
+                reference_cache["cues"] = cues
+                return cues
+        return []
 
     def evaluate_existing(entry: dict) -> tuple[bool, dict | None]:
         if entry["source"] == "sidecar":
@@ -5596,19 +5713,33 @@ def subs_existing_decision(config: dict, video_path: Path, inventory: dict, sett
         else:
             cues = subs_extract_embedded_cues(video_path, entry["track"], work_dir)
         cues, _removed = subs_filter_ad_cues(cues)
-        report = subs_quality_report(cues, reference_cues, duration, settings, is_mt=False)
+        # Fast gate on CJK ratio alone before touching any embedded reference track (saved on NAS).
+        cjk_ratio, chinese_lines = subs_cjk_ratio(cues)
+        if cjk_ratio < float(settings.get("cjkRatioMin", 0.6)) or chinese_lines < 3:
+            return False, None
+        last_end = max((c["end"] for c in cues), default=0.0)
+        if duration > 0 and abs(duration - last_end) > float(settings.get("maxEndDeltaSeconds", 90.0)):
+            return False, None
+        ref_cues = get_reference_cues()
+        report = subs_quality_report(cues, ref_cues, duration, settings, is_mt=False)
         return report["passed"], {"report": report, "cues": cues}
 
     complete_simplified = []
-    for entry in classified["simplified"]:
+    # Evaluate EXTERNAL simplified subtitles BEFORE embedded ones; stop on first complete match.
+    ordered_simplified = [e for e in classified["simplified"] if e["source"] == "sidecar"] + [e for e in classified["simplified"] if e["source"] == "embedded"]
+    for entry in ordered_simplified:
         ok, detail = evaluate_existing(entry)
         if ok:
             complete_simplified.append((entry, detail))
+            break
     complete_tw = []
-    for entry in classified["traditional"]:
-        ok, detail = evaluate_existing(entry)
-        if ok:
-            complete_tw.append((entry, detail))
+    if not complete_simplified:
+        ordered_tw = [e for e in classified["traditional"] if e["source"] == "sidecar"] + [e for e in classified["traditional"] if e["source"] == "embedded"]
+        for entry in ordered_tw:
+            ok, detail = evaluate_existing(entry)
+            if ok:
+                complete_tw.append((entry, detail))
+                break
     # Also check existing simplified ASS sidecars that match the primary output tag (for MT upgrade and idempotency).
     target_video = output_video or video_path
     primary_tag = subs_language_tag(settings)
@@ -5616,7 +5747,8 @@ def subs_existing_decision(config: dict, video_path: Path, inventory: dict, sett
     secondary_tag = str(settings.get("secondaryLanguageTag") or "zh-Hans")
     secondary_sidecar = target_video.with_name(f"{target_video.stem}.{secondary_tag}.srt")
     return {
-        "classified": classified, "duration": duration, "referenceCues": reference_cues,
+        "classified": classified, "duration": duration, "referenceCues": reference_cache["cues"],
+        "getReferenceCues": get_reference_cues,
         "completeSimplified": complete_simplified, "completeTw": complete_tw,
         "primarySidecar": primary_sidecar, "secondarySidecar": secondary_sidecar,
     }
@@ -5715,10 +5847,11 @@ def subs_prepare_cue_set(
     if variant == "zh-HK" and not target.get("acceptVariant"):
         return {"ok": False, "reason": "variant_zh_hk_not_simplified", "name": filename}
     cues, ad_removed = subs_filter_ad_cues(cues)
-    quality = subs_quality_report(cues, decision["referenceCues"], decision["duration"], settings, is_mt=is_mt)
+    reference_cues = decision["getReferenceCues"]() if callable(decision.get("getReferenceCues")) else decision.get("referenceCues", [])
+    quality = subs_quality_report(cues, reference_cues, decision["duration"], settings, is_mt=is_mt)
     if not quality["passed"]:
         return {"ok": False, "reason": "quality_gate:" + ",".join(quality["issues"]), "name": filename, "quality": quality}
-    timeline = subs_check_timeline(cues, decision["referenceCues"], decision["duration"], settings)
+    timeline = subs_check_timeline(cues, reference_cues, decision["duration"], settings)
     if timeline["timelineIssue"]:
         return {"ok": False, "reason": f"timeline:{timeline['timelineIssue']}", "name": filename, "timeline": timeline}
     applied_offset = offset_override if offset_override is not None else timeline["appliedOffsetSeconds"]
@@ -5749,7 +5882,7 @@ def subs_prepare_cue_set(
         else:
             # Never silently keep traditional script under a Simplified label.
             return {"ok": False, "reason": "opencc_missing_for_zh_tw", "name": filename, "conversionWarning": "opencc_missing"}
-    final_quality = subs_quality_report(cues, decision["referenceCues"], decision["duration"], settings, is_mt=is_mt)
+    final_quality = subs_quality_report(cues, reference_cues, decision["duration"], settings, is_mt=is_mt)
     if not final_quality["passed"]:
         return {"ok": False, "reason": "quality_gate_after_adjust:" + ",".join(final_quality["issues"]), "name": filename}
     member_key = str(Path(filename).name)
@@ -5765,7 +5898,7 @@ def subs_prepare_cue_set(
         "ok": True,
         "name": member_key,
         "cues": cues,
-        "referenceCues": decision["referenceCues"],
+        "referenceCues": reference_cues,
         "isMt": is_mt,
         "machineTranslated": is_mt,
         "provider": provider_name,
@@ -5882,9 +6015,38 @@ def subs_collect_candidates(
 
         # Sort local archives by match score; fetch at most max_candidates per provider to bound cost.
         raw_candidates.sort(key=lambda item: -subs_release_match_score(target["features"], item.get("releaseName", ""))[0])
+        if provider.get("apiFlavor") == "opensubtitles" or provider.get("type") == "api":
+            # Rank non-SDH simplified Chinese + release match first to protect scarce download quota.
+            def candidate_rank(item: dict) -> tuple:
+                lang = str(item.get("language") or "").casefold()
+                lang_bonus = 0 if lang in {"zh-cn", "zh-hans"} else (15 if lang == "zh" else (-20 if lang in {"zh-tw", "zh-hant"} else 0))
+                sdh_penalty = -40 if item.get("hearingImpaired") else 0
+                score = subs_release_match_score(target["features"], item.get("releaseName", ""))[0]
+                return (-(score + lang_bonus + sdh_penalty),)
+            raw_candidates.sort(key=candidate_rank)
+
+        if not persist:
+            # DRY-RUN: NEVER call download endpoints (they consume quota). Report free search hits only.
+            for item in raw_candidates[:max_candidates]:
+                attempts.append({
+                    "provider": provider_name, "source": item.get("releaseName") or item.get("name"),
+                    "status": "search_hit_dry_run", "language": item.get("language"),
+                    "hearingImpaired": item.get("hearingImpaired", False), "isMt": bool(item.get("isMt")),
+                })
+            continue
+
+        daily_budget = int(provider.get("dailyBudget", 0) or 0)
+        max_downloads_this_run = int(provider.get("maxDownloadsPerRun", 1 if daily_budget > 0 else 3))
+        max_downloads_this_run = max(1, min(10, max_downloads_this_run))
         provider_found = 0
         challenge_hit = False
+        downloads_this_provider = 0
         for item in raw_candidates[:max_candidates]:
+            if item.get("kind") not in {"file", "archive"} and downloads_this_provider >= max_downloads_this_run:
+                attempts.append({"provider": provider_name, "status": "budget_guard_stop", "reason": f"max_downloads_per_run={max_downloads_this_run}"})
+                break
+            if item.get("kind") not in {"file", "archive"}:
+                downloads_this_provider += 1
             try:
                 blobs = subs_fetch_candidate_material(config, provider_name, provider, item, staging, target, persist=persist)
             except SubsChallengeError as exc:
@@ -6084,6 +6246,13 @@ def subs_process_video(
     else:
         season_value = episode_value = None
 
+    prev_state_dir = getattr(_SUBS_TLS, "state_dir", None)
+    prev_readonly = getattr(_SUBS_TLS, "readonly", False)
+    prev_timeout = getattr(_SUBS_TLS, "extract_timeout", None)
+    _SUBS_TLS.state_dir = str(subs_state_dir(config))
+    _SUBS_TLS.readonly = bool(dry_run)
+    _SUBS_TLS.extract_timeout = float(settings.get("probeTimeoutSeconds", 45.0))
+
     target_video = target_video or resolved_video
     staging = Path(tempfile.mkdtemp(prefix="media-downloader-subs-"))
     os.chmod(staging, 0o700)
@@ -6252,6 +6421,9 @@ def subs_process_video(
         return base_record
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+        _SUBS_TLS.state_dir = prev_state_dir
+        _SUBS_TLS.readonly = prev_readonly
+        _SUBS_TLS.extract_timeout = prev_timeout
 
 
 def settings_and_config(config: dict) -> dict:
@@ -6276,12 +6448,10 @@ def subs_selected_videos(path: Path, args) -> list[Path]:
 
 
 def command_subs(args) -> int:
-    global _SUBS_CACHE_READONLY
     config = load_config()
     providers_filter = [part.strip() for part in args.sub_providers.split(",") if part.strip()] if args.sub_providers else None
     exclude = {part.strip() for part in args.sub_exclude.split(",") if part.strip()} if args.sub_exclude else set()
     dry_run = bool(args.dry_run)
-    _SUBS_CACHE_READONLY = dry_run
     offline = bool(args.offline or os.environ.get("MEDIA_DOWNLOADER_OFFLINE") == "1")
     metadata = metadata_from_file(args.metadata) if getattr(args, "metadata", None) else {}
     if args.sweep:

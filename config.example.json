@@ -179,6 +179,7 @@
         "type": "api",
         "apiFlavor": "opensubtitles",
         "baseUrl": "https://api.opensubtitles.com/api/v1",
+        "userAgent": "AgentMediaPipeline v0.5.2",
         "media": [
           "movie",
           "tv"
@@ -190,7 +191,7 @@
           "authHeader": "Api-Key"
         },
         "rateLimitSeconds": 3,
-        "dailyBudget": 20,
+        "dailyBudget": 5,
         "onChallenge": "circuit_break",
         "cooldownSeconds": 3600
       },

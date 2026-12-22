@@ -189,6 +189,12 @@ yt-dlp 来源不写 `--format` 时选择最佳可用流；需要限制质量时�
 - **与整理/归档流程配合**：在 `ingest`/`adopt`/`organize` 加 `--sub-auto` 时，字幕写入工作区 `outputRoot` 的 `Season XX/` 下，随 `archive()` 一起交付到 NAS 目标或 `downloadDir` 并清理缓存。字幕没找到默认不拖垮已经转好的视频（`subs.strict: true` 可改为强制）。默认 `noClobber` 不覆盖不同字幕；只有满足 `allowUpgradeFromMt` 且 manifest 记录 `machineTranslated: true`、磁盘 SHA-256 未变化时才替换旧机翻字幕，并先把备份保存到媒体库之外。
 - **OpenCC 探测、缓存与巡检并发**：默认 `languageTagStyle: "zh"`，落盘统一为 `<视频名>.zh.ass`（同时开 `zh_srt` 时附带 `zh-Hans.srt`），机翻只在 manifest 和 ASS 头部标记。繁转简按顺序尝试：当前 Python 的 `opencc` 包、`opencc` CLI、`subs.openccPath`（可填 opencc 二进制路径，也可填装了 `opencc` 包的虚拟环境 Python 路径），以及常见工作区 `.venv/bin/python`（例如 OpenClaw 工作区里已装 Python 包 `opencc` 的 venv），无需强制装系统包。内嵌轨清单和提取出的字幕内容按 `(路径, 大小, mtime)` 缓存到 `stateDir/subs/` 下，避免在 NAS 上反复 `ffprobe`/`ffmpeg` 读取（`--dry-run` 只读缓存、绝不写缓存）。输出语义明确：`skipped_existing` 只给 `skipReason`（不会带误导性的 `manualRequiredReason`），`manual_required` 才带 `manualRequiredReason` 和 `manualRequired` 明细。文件夹/`--sweep` 支持 `--concurrency N`（`1`–`4`，默认 `1`），并发时依然遵守各源的限速与持久化熔断。
 
+配额与大文件性能保护规则：
+
+- **免费搜索与下载配额分开**：`dailyBudget` 只限制真实的字幕下载调用（`dailyDownloadCount` 单独计数），免费搜索不占用下载配额。对有 `dailyBudget` 的源（例如免费 OpenSubtitles 每天 5 次），单轮**默认最多只下载 `maxDownloadsPerRun` 个候选（默认 1）**，一个合格即停止，剩余额度留给后续或人工选择。`--dry-run` **绝不调用下载接口**，只发免费搜索请求并返回 `search_hit_dry_run` 候选清单。OpenSubtitles 的 `userAgent` 默认使用 `AgentMediaPipeline v0.5.2` 规范格式。
+- **大文件快路径**：先读取并校验几 KB 的外挂字幕，一条合格即直接判定完成，不再扫描 GB 级内嵌字幕。英文参考轨最多只抽一条最佳普通英文轨（跳过 SDH/forced），受 `subs.probeTimeoutSeconds`（默认 `45` 秒）超时保护；超时或抽取失败会写入 24 小时负缓存并降级为片长/自身跨度校验（`referenceBasis: "duration_only"`），绝不让整轮卡死。
+
+
 默认 Plex 电视剧模板在取得可靠单集标题时命名为 `剧名 - S01E03 - 单集标题.ext`；没有标题则保持 `剧名 - S01E03.ext`。同一个标题和该集自己的来源 ID 写入单集 NFO；`tvshow.nfo` 只保存整部剧资料，不重复塞入全季集数清单。元数据查询默认按需启用：`metadata.provider: "none"` 会禁用所有 provider 请求，省略 `metadata` 配置也不会隐式访问 TVMaze。若 `metadata.requireArtwork` 开启但找不到海报，可用 `--allow-missing-artwork` 对单次任务放行；它不会修改私有配置。`provider: "tmdb"` 仍默认保留 TVMaze fallback；省略 provider 时需显式设置 `tvFallback: "tvmaze"` 才启用。TMDB、TVMaze fallback、Jackett 和 Prowlarr 都是可选项，缺少凭据不会阻塞直链、本地文件或网页媒体主流程。
 
 `repair` 只接受单部剧目录，默认仅输出 JSON 预览；显式 `--apply` 才执行。它支持 Season 0，将同名字幕、单集图片和 NFO 随媒体一起处理；没有可靠集标题就保留原路径，`tvshow.nfo` 不修改。新路径全部复制并逐字节校验后才移除旧路径，中断最多留下副本。多集单文件（如 `S01E01-E02`）仍要求先拆分。
