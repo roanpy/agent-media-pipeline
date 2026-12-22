@@ -5950,11 +5950,13 @@ def subs_search_subdl(config: dict, provider_name: str, provider: dict, target: 
         lang_code = {"CN": "zh-CN", "CHS": "zh-CN", "ZH-CN": "zh-CN", "ZH": "zh-TW", "CHT": "zh-TW", "ZH-TW": "zh-TW"}.get(raw_lang_code, raw_lang_code.lower() or "zh-CN")
         is_ai = bool(item.get("ai") or item.get("is_ai") or item.get("ai_translated") or str(item.get("type", "")).casefold() == "ai")
         for cand_label, cand_url in candidate_urls:
+            cand_imdb = item.get("imdb_id")
             results.append({
                 "providerKind": "subdl", "kind": "download_url", "downloadUrl": cand_url,
                 "name": cand_label, "releaseName": release_name or cand_label,
                 "language": lang_code, "isMt": is_ai,
                 "hearingImpaired": bool(item.get("hi") or item.get("hearing_impaired")),
+                "imdbId": str(cand_imdb) if cand_imdb else None,
             })
             break
     return results
@@ -6400,6 +6402,9 @@ def subs_candidate_identity_ok(item: dict, target: dict) -> tuple[bool, str]:
     """Triple identity gate: TMDB/IMDb feature_details ID > release/year consistency."""
     if item.get("kind") in {"file", "archive"} or not item.get("providerKind"):
         return True, "local"
+    rel_name = item.get("releaseName") or item.get("name", "")
+    if re.search(r"(?i)(?:\.|\s|_|-)CAM(?:\.|-|\s|_|$)|CAMRip|HD-?CAM|\bTS\b|HDTS|TeleSync|TELESYNC|预售版枪版", rel_name) and not target.get("allowCamSubs"):
+        return False, "cam_or_telesync_release"
     target_tmdb = target.get("tmdbId")
     target_imdb = subs_normalize_imdb(target.get("imdbId"))
     cand_tmdb = item.get("tmdbId")
