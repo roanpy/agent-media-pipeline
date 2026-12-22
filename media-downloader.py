@@ -6038,15 +6038,14 @@ def subs_collect_candidates(
         # Sort local archives by match score; fetch at most max_candidates per provider to bound cost.
         raw_candidates.sort(key=lambda item: -subs_release_match_score(target["features"], item.get("releaseName", ""))[0])
         if provider.get("apiFlavor") == "opensubtitles" or provider.get("type") == "api":
-            # Rank non-SDH simplified Chinese + release match first to protect scarce download quota.
-            def candidate_rank(item: dict) -> tuple:
+            # OpenSubtitles API already ranks by moviehash / relevance; only gently boost zh-CN non-SDH candidates
+            # while keeping the API's relevance order among equal language classes.
+            def candidate_rank(indexed: tuple[int, dict]) -> tuple:
+                idx, item = indexed
                 lang = str(item.get("language") or "").casefold()
-                lang_bonus = 0 if lang in {"zh-cn", "zh-hans"} else (15 if lang == "zh" else (-20 if lang in {"zh-tw", "zh-hant"} else 0))
-                sdh_penalty = -40 if item.get("hearingImpaired") else 0
-                score = subs_release_match_score(target["features"], item.get("releaseName", ""))[0]
-                title_score = int(subs_title_match_ratio(target["title"], item.get("releaseName", "")) * 200)
-                return (-(score + lang_bonus + sdh_penalty + title_score),)
-            raw_candidates.sort(key=candidate_rank)
+                lang_rank = 0 if lang in {"zh-cn", "zh-hans"} and not item.get("hearingImpaired") else (1 if lang in {"zh", "zh-cn"} else 2)
+                return (lang_rank, idx)
+            raw_candidates = [item for _idx, item in sorted(enumerate(raw_candidates), key=candidate_rank)]
 
         if not persist:
             # DRY-RUN: NEVER call download endpoints (they consume quota). Report free search hits only.
@@ -6066,21 +6065,7 @@ def subs_collect_candidates(
         provider_found = 0
         challenge_hit = False
         downloads_this_provider = 0
-        top_ratio = max((subs_title_match_ratio(target["title"], it.get("releaseName") or it.get("name", "")) for it in raw_candidates), default=0.0)
         for item in raw_candidates[:max_candidates]:
-            if item.get("kind") not in {"file", "archive"}:
-                ratio = subs_title_match_ratio(target["title"], item.get("releaseName") or item.get("name", ""))
-                rel_name = item.get("releaseName") or item.get("name", "")
-                rel_years = re.findall(r"\b(20\d{2}|19\d{2})\b", rel_name)
-                year_ok = not target.get("year") or (target.get("year") and str(target["year"]) in rel_years)
-                # Protect daily quota: skip releases whose title match is far below the best match AND year does not match,
-                # or zero-overlap unrelated releases when searching a multi-word Latin title.
-                unrelated = (ratio < max(0.2, top_ratio * 0.3) and not year_ok and not (target.get("tmdbId") or target.get("imdbId"))) or (
-                    top_ratio >= 0.5 and ratio < top_ratio * 0.25 and not (target.get("tmdbId") or target.get("imdbId"))
-                )
-                if unrelated:
-                    attempts.append({"provider": provider_name, "source": item.get("releaseName") or item.get("name"), "status": "skipped_title_mismatch", "titleMatchRatio": round(ratio, 2)})
-                    continue
             if item.get("kind") not in {"file", "archive"} and downloads_this_provider >= max_downloads_this_run:
                 attempts.append({"provider": provider_name, "status": "budget_guard_stop", "reason": f"max_downloads_per_run={max_downloads_this_run}"})
                 break
