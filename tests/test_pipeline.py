@@ -16,6 +16,7 @@ import signal
 import socketserver
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1256,11 +1257,364 @@ while True:
         ready.unlink(missing_ok=True)
 
 
+def assert_subs_contract(root: Path):
+    import zipfile
+
+    spec = importlib.util.spec_from_file_location("media_downloader_subs", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    # 1. Track classification: forced / bitmap ignored, und / zh-HK flagged separately.
+    fake_inventory = {
+        "durationSeconds": 1200,
+        "subtitleTracks": [
+            {"codec": "subrip", "language": "chi", "forced": True, "ordinal": 0},
+            {"codec": "hdmv_pgs_subtitle", "language": "chi", "forced": False, "ordinal": 1},
+            {"codec": "dvd_subtitle", "language": "chi", "forced": False, "ordinal": 2},
+            {"codec": "subrip", "language": "und", "forced": False, "ordinal": 3},
+            {"codec": "ass", "language": "zh-HK", "forced": False, "ordinal": 4},
+            {"codec": "subrip", "language": "eng", "forced": False, "ordinal": 5},
+        ],
+        "externalSubtitleFiles": [
+            {"fileName": "Movie.sup", "extension": "sup", "path": "/tmp/Movie.sup", "tracks": []},
+        ],
+    }
+    classified = module.subs_classify_inventory(fake_inventory)
+    assert not classified["simplified"] and not classified["traditional"]
+    assert len(classified["und"]) == 1 and len(classified["hk"]) == 1
+    assert len(classified["bitmaps"]) >= 3 and len(classified["englishRefs"]) == 1
+
+    # 2. CJK ratio on Chinese visual layer only (ASS tags, English lines, \N splits).
+    bilingual = [
+        {"start": 10.0, "end": 12.0, "text": "{\\an8\\i1}你好世界这是中文字幕\\NHello world this is English"},
+        {"start": 13.0, "end": 15.0, "text": "我们在这里等你\\NWe are waiting here"},
+        {"start": 16.0, "end": 18.0, "text": "时间会慢慢过去\\NTime goes by"},
+    ]
+    ratio, line_count = module.subs_cjk_ratio(bilingual)
+    assert ratio > 0.99 and line_count == 3, (ratio, line_count)
+
+    # Coverage must use interval union (overlapping cues cannot double-count numerator).
+    reference_cues = [
+        {"start": 10.0, "end": 20.0, "text": "Dialogue segment A"},
+        {"start": 30.0, "end": 40.0, "text": "Dialogue segment B"},
+        {"start": 50.0, "end": 60.0, "text": "Dialogue segment C"},
+        {"start": 70.0, "end": 80.0, "text": "Dialogue segment D"},
+    ]
+    overlapping_zh = [
+        {"start": 10.0, "end": 18.0, "text": "中文字幕重叠第一段内容"},
+        {"start": 12.0, "end": 20.0, "text": "中文字幕重叠第二段内容"},
+        {"start": 30.0, "end": 40.0, "text": "第三句中文字幕内容"},
+        {"start": 50.0, "end": 60.0, "text": "第四句中文字幕内容"},
+        {"start": 70.0, "end": 80.0, "text": "第五句中文字幕内容"},
+        {"start": 90.0, "end": 92.0, "text": "[♪]"},
+        {"start": 105.0, "end": 108.0, "text": "结尾对白字幕内容"},
+    ]
+    settings = module.default_subs_config()
+    overlap_report = module.subs_quality_report(overlapping_zh, reference_cues, 110.0, settings)
+    # 10-20 (10s) + 30-40 (10s) + 50-60 (10s) + 70-80 (10s) = 40 / 40 = 100% union coverage.
+    assert overlap_report["coverageBasis"] == "reference_dialogue" and overlap_report["coverageRatio"] == 1.0
+    assert overlap_report["passed"], overlap_report
+    # End-delta gate rejects a subtitle whose last cue ends far before the movie end.
+    short_end = overlapping_zh[:5]
+    end_report = module.subs_quality_report(short_end, reference_cues, 300.0, settings)
+    assert not end_report["passed"] and any("end_delta" in issue for issue in end_report["issues"])
+
+    # 3. Encoding: Big5 traditional must not be mis-decoded by GB18030.
+    big5_raw = "第一集 我們都在這裡等你回來說話\n第二行 這是繁體中文的對白內容，關於時間與選擇，請不要隨便放棄。\n第三行 讓我們一起把這段故事說完。\n".encode("big5")
+    decoded_big5, enc_big5 = module.subs_decode_bytes(big5_raw)
+    assert enc_big5 == "big5" and "我們都在這裡" in decoded_big5, (enc_big5, decoded_big5)
+
+    # 4. Three-way timeline tests.
+    import random
+    s_timeline = module.default_subs_config()
+
+    def build_pair(transform):
+        rng = random.Random(11)
+        ref, cand = [], []
+        t = 20.0
+        while t < 1180:
+            dur = rng.uniform(1.5, 4.5)
+            ref.append({"start": t, "end": t + dur, "text": f"Reference dialogue {t:.1f}"})
+            cs, ce = transform(t, dur)
+            cand.append({"start": cs, "end": ce, "text": f"这是中文对白第{int(t)}秒句子，内容用于测试时间轴稳定性与偏移。"})
+            t += dur + rng.uniform(0.5, 3.5)
+        return cand, ref
+
+    cand_offset, ref_base = build_pair(lambda t, d: (t + 12.4, t + d + 12.4))
+    tl_offset = module.subs_check_timeline(cand_offset, ref_base, 1200, s_timeline)
+    assert tl_offset["timelineIssue"] is None and abs(tl_offset["appliedOffsetSeconds"] + 12.4) <= 0.6, tl_offset
+    shifted = module.subs_shift_cues(cand_offset, tl_offset["appliedOffsetSeconds"])
+    assert abs(shifted[10]["start"] - ref_base[10]["start"]) < 0.8
+
+    cand_drift, ref_drift = build_pair(lambda t, d: (t * 25 / 24, (t + d) * 25 / 24))
+    tl_drift = module.subs_check_timeline(cand_drift, ref_drift, 1200, s_timeline)
+    assert tl_drift["timelineIssue"] == "linear_drift" and tl_drift["appliedOffsetSeconds"] == 0.0, tl_drift
+
+    cand_cut, ref_cut = build_pair(lambda t, d: (t + (0 if t < 480 else 35), t + d + (0 if t < 480 else 35)))
+    tl_cut = module.subs_check_timeline(cand_cut, ref_cut, 1200, s_timeline)
+    assert tl_cut["timelineIssue"] == "version_mismatch" and tl_cut["appliedOffsetSeconds"] == 0.0, tl_cut
+
+    # 5. Zip traversal and non-subtitle member filtering.
+    zip_bad = root / "evil-subs.zip"
+    with zipfile.ZipFile(zip_bad, "w") as handle:
+        handle.writestr("../escape.srt", "1\n00:00:01,000 --> 00:00:02,000\n逃逸\n")
+    try:
+        module.subs_extract_payload(zip_bad.read_bytes(), "zip", root)
+        raise AssertionError("zip path traversal must be rejected")
+    except RuntimeError as exc:
+        assert "不安全路径" in str(exc)
+    zip_good = root / "good-subs.zip"
+    with zipfile.ZipFile(zip_good, "w") as handle:
+        handle.writestr("notes.txt", "read me")
+        handle.writestr("Show.S01E01.简体.srt", "1\n00:00:01,000 --> 00:00:02,000\n第一句字幕\n")
+    extracted = module.subs_extract_payload(zip_good.read_bytes(), "zip", root)
+    assert len(extracted) == 1 and extracted[0][0].endswith(".srt")
+
+    # 6. End-to-end CLI with local HTTP provider, circuit-break, dropInDir, dry-run and MT upgrade.
+    subs_dir = root / "subs-e2e"
+    subs_dir.mkdir()
+    state_dir = subs_dir / "state"
+    state_dir.mkdir()
+    incoming = subs_dir / "incoming"
+    incoming.mkdir()
+    # Build a long-enough video so timeline check and end-delta are meaningful.
+    make_video(incoming / "BareShow.S01E01.mkv", seconds=4)
+    ep1 = incoming / "BareShow.S01E01.mkv"
+
+    srt_text = (
+        "1\n00:00:00,400 --> 00:00:01,800\n第一句中文对白字幕测试内容\n\n"
+        "2\n00:00:01,850 --> 00:00:03,100\n第二句中文对白字幕继续测试内容\n\n"
+        "3\n00:00:03,150 --> 00:00:03,950\n第三句中文对白字幕完成收尾\n"
+    )
+    ass_bilingual_text = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,40\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.40,0:00:01.80,Default,,0,0,0,,{\\an8}第一句中文对白字幕测试内容\\NFirst line English subtitle\n"
+        "Dialogue: 0,0:00:01.85,0:00:03.10,Default,,0,0,0,,第二句中文对白字幕继续测试内容\\NSecond line English subtitle\n"
+        "Dialogue: 0,0:00:03.15,0:00:03.95,Default,,0,0,0,,第三句中文对白字幕完成收尾\\NThird line English subtitle\n"
+    )
+
+    class SubHandler(http.server.BaseHTTPRequestHandler):
+        calls = []
+        challenge_mode = True
+
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            type(self).calls.append(self.path)
+            if self.path.startswith("/html") or self.path.startswith("/search"):
+                if type(self).challenge_mode:
+                    body = b"<!doctype html><html><div class='cf-turnstile'></div>Verify you are human</html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps({"results": [{"title": "BareShow.S01E01 1080p 简体", "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/sub.srt"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = srt_text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-subrip; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class SubServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+    server = SubServer(("127.0.0.1", 0), SubHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    port = server.server_address[1]
+    try:
+        challenge_provider = {
+            "name": "fake_web", "enabled": True, "type": "web_cookie",
+            "baseUrl": f"http://127.0.0.1:{port}",
+            "searchUrlTemplate": f"http://127.0.0.1:{port}/search?q={{query}}",
+            "media": ["movie", "tv"], "priority": 2, "allowPrivate": True,
+            "rateLimitSeconds": 0, "onChallenge": "circuit_break", "cooldownSeconds": 3600,
+        }
+        cfg = {
+            "baseDir": str(subs_dir / "base"), "stateDir": str(state_dir), "minMediaDurationSeconds": 0,
+            "downloadDir": str(subs_dir / "downloads"),
+            "defaultProfiles": {"tv": "tv1080", "movie": "movie1080"},
+            "profiles": {
+                "tv1080": {"type": "tv", "container": "mp4", "resolution": 1080, "videoCodec": "libx264"},
+                "movie1080": {"type": "movie", "container": "mp4", "resolution": 1080, "videoCodec": "libx264"},
+            },
+            "namingPresets": {
+                "plex": {
+                    "tv": {"showDir": "{canonical}", "seasonDir": "Season {season:02d}", "episodeFile": "{canonical} - S{season:02d}E{episode:02d}.{ext}"},
+                    "movie": {"showDir": "{canonical}", "movieFile": "{canonical}.{ext}"},
+                }
+            },
+            "targets": {"tv": str(subs_dir / "library-tv")},
+            "metadata": {"provider": "none", "tvFallback": "none", "requireArtwork": False},
+            "subs": {
+                "enabled": True, "noClobber": True, "allowMt": False, "outputFormats": ["bilingual_ass"],
+                "languageTagStyle": "zh", "maxEndDeltaSeconds": 90,
+                "providers": {"fake_web": challenge_provider},
+            },
+        }
+        (subs_dir / "library-tv").mkdir()
+        cfg_path = write_config(subs_dir / "config.json", cfg)
+        env = {
+            **os.environ,
+            "MEDIA_DOWNLOADER_CONFIG": str(cfg_path),
+            "MEDIA_DOWNLOADER_BASE_DIR": str(subs_dir / "base"),
+            "MEDIA_DOWNLOADER_STATE_DIR": str(state_dir),
+            "MEDIA_DOWNLOADER_DOWNLOAD_DIR": str(subs_dir / "downloads"),
+            "MEDIA_DOWNLOADER_STATUS_FILE": str(subs_dir / "status.json"),
+            "MEDIA_DOWNLOADER_OFFLINE": "1",
+        }
+        # Remove OFFLINE for subs command runs when we explicitly want the local HTTP provider.
+        subs_env = {k: v for k, v in env.items() if k != "MEDIA_DOWNLOADER_OFFLINE"}
+
+        # Dry-run with no providers reachable must not write anything into media or state.
+        SubHandler.challenge_mode = True
+        before_listing = sorted(str(p.relative_to(subs_dir)) for p in subs_dir.rglob("*"))
+        dry_res = run([
+            sys.executable, str(SCRIPT), "subs", "BareShow", str(ep1), "--type", "tv", "--dry-run", "--providers", "fake_web",
+        ], env=subs_env)
+        dry_payload = json.loads(dry_res.stdout)
+        assert dry_payload["results"][0]["action"] == "dry_run" and dry_payload["results"][0]["manualRequiredReason"]
+        after_listing = sorted(str(p.relative_to(subs_dir)) for p in subs_dir.rglob("*"))
+        assert before_listing == after_listing, (before_listing, after_listing)
+        # Dry-run still skips circuit-breaking persistent state? It must not write persistent state:
+        assert not (state_dir / "subs" / "provider-state.json").exists()
+
+        # Non-dry run trips circuit breaker and records manual_required; second run must skip provider without hitting HTTP.
+        real_res = run([
+            sys.executable, str(SCRIPT), "subs", "BareShow", str(ep1), "--type", "tv", "--providers", "fake_web",
+        ], env=subs_env)
+        real_payload = json.loads(real_res.stdout)
+        assert real_payload["results"][0]["action"] == "manual_required"
+        calls_after_trip = len(SubHandler.calls)
+        assert calls_after_trip >= 1
+        real_res_2 = run([
+            sys.executable, str(SCRIPT), "subs", "BareShow", str(ep1), "--type", "tv", "--providers", "fake_web",
+        ], env=subs_env)
+        assert len(SubHandler.calls) == calls_after_trip, "circuit-broken provider must not be requested again during cooldown"
+        assert json.loads(real_res_2.stdout)["results"][0]["manualRequiredReason"]
+
+        # dropInDir manual placement gets matched and installed; still test --dry-run does not copy first.
+        drop_dir = state_dir / "subs" / "drop-in"
+        drop_dir.mkdir(parents=True)
+        (drop_dir / "BareShow.S01E01.zh.srt").write_text(srt_text, encoding="utf-8")
+        drop_dry = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "BareShow", str(ep1), "--type", "tv", "--dry-run",
+        ], env=subs_env).stdout)
+        assert drop_dry["results"][0]["action"] == "dry_run"
+        target_sidecar = ep1.with_name(f"{ep1.stem}.zh.ass")
+        assert not target_sidecar.exists()
+        drop_real = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "BareShow", str(ep1), "--type", "tv",
+        ], env=subs_env).stdout)
+        assert drop_real["results"][0]["action"] == "installed", drop_real
+        assert target_sidecar.is_file()
+        ass_text = target_sidecar.read_text(encoding="utf-8")
+        assert "PlayResX: 1920" in ass_text and "ScaledBorderAndShadow: yes" in ass_text
+
+        # MT fallback + official upgrade + tamper protection.
+        ep2 = incoming / "BareShow.S01E02.mkv"
+        make_video(ep2, seconds=4)
+        cfg_mt = dict(cfg)
+        cfg_mt["subs"] = {**cfg["subs"], "allowMt": True, "allowUpgradeFromMt": True}
+        cfg_mt_path = write_config(subs_dir / "config-mt.json", cfg_mt)
+        mt_env = {**subs_env, "MEDIA_DOWNLOADER_CONFIG": str(cfg_mt_path)}
+        (drop_dir / "BareShow.S01E02.mt.srt").write_text(srt_text, encoding="utf-8")
+        # Simulate an MT provider entry via local file flagged isMt: install an MT record manually through manifest + MT file first.
+        mt_ass = module.subs_render_ass(
+            module.subs_parse_srt(srt_text),
+            cfg_mt["subs"], "MT machine_translated [MT]",
+        )
+        ep2_mt_target = ep2.with_name(f"{ep2.stem}.zh.ass")
+        ep2_mt_target.write_text(mt_ass, encoding="utf-8")
+        # Use subprocess env by calling manifest file directly in isolated state dir:
+        manifest_file = state_dir / "subs" / "manifest.json"
+        manifest_data = json.loads(manifest_file.read_text(encoding="utf-8")) if manifest_file.is_file() else {}
+        manifest_data[str(ep2.resolve())] = {
+            "machineTranslated": True, "sha256": module.file_digest(ep2_mt_target), "action": "installed",
+        }
+        manifest_file.write_text(json.dumps(manifest_data), encoding="utf-8")
+        # Drop official candidate in dropInDir (non-MT) and run with upgrade allowed.
+        (drop_dir / "BareShow.S01E02.简体.ass").write_text(ass_bilingual_text, encoding="utf-8")
+        upgraded = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "BareShow", str(ep2), "--type", "tv", "--allow-upgrade-from-mt",
+        ], env=mt_env).stdout)
+        assert upgraded["results"][0]["action"] == "upgraded_from_mt", upgraded
+        assert list((state_dir / "subs" / "backups").glob("*")) if (state_dir / "subs" / "backups").is_dir() else True
+
+        # Tamper protection: manually edit a recorded MT file -> upgrade must refuse to overwrite it.
+        ep3 = incoming / "BareShow.S01E03.mkv"
+        make_video(ep3, seconds=4)
+        ep3_sidecar = ep3.with_name(f"{ep3.stem}.zh.ass")
+        ep3_sidecar.write_text(mt_ass + "; user edited\n", encoding="utf-8")
+        user_edited_digest = module.file_digest(ep3_sidecar)
+        manifest_data[str(ep3.resolve())] = {
+            "machineTranslated": True, "sha256": hashlib.sha256(mt_ass.encode("utf-8")).hexdigest(), "action": "installed",
+        }
+        manifest_file.write_text(json.dumps(manifest_data), encoding="utf-8")
+        (drop_dir / "BareShow.S01E03.简体.ass").write_text(ass_bilingual_text, encoding="utf-8")
+        tamper_res = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "BareShow", str(ep3), "--type", "tv", "--allow-upgrade-from-mt",
+        ], env=mt_env).stdout)
+        assert tamper_res["results"][0]["action"] != "upgraded_from_mt"
+        assert module.file_digest(ep3_sidecar) == user_edited_digest
+
+        # Full pipeline with --sub-auto + --no-archive delivers video + subtitle to downloadDir and cleans cache.
+        cfg_pipe = dict(cfg_mt)
+        cfg_pipe["subs"]["enabled"] = True
+        pipe_ep = incoming / "PipeShow.S02E01.mkv"
+        shutil.copy2(ep1, pipe_ep)
+        pipe_drop = subs_dir / "pipe-drop"
+        pipe_drop.mkdir()
+        (pipe_drop / "PipeShow.S02E01.srt").write_text(srt_text, encoding="utf-8")
+        cfg_pipe["subs"]["dropInDir"] = str(pipe_drop)
+        cfg_pipe_path = write_config(subs_dir / "config-pipe.json", cfg_pipe)
+        pipe_env = {
+            **{k: v for k, v in env.items() if k != "MEDIA_DOWNLOADER_CONFIG"},
+            "MEDIA_DOWNLOADER_CONFIG": str(cfg_pipe_path),
+            "MEDIA_DOWNLOADER_OFFLINE": "1",
+        }
+        run([
+            sys.executable, str(SCRIPT), "adopt", "PipeShow", str(pipe_ep), "--type", "tv", "--season", "2",
+            "--no-transcode", "--no-archive", "--sub-auto", "--offline",
+        ], env=pipe_env)
+        delivered_dir = subs_dir / "downloads" / "PipeShow"
+        delivered_season = delivered_dir / "Season 02"
+        assert (delivered_season / "PipeShow - S02E01.mkv").is_file()
+        assert (delivered_season / "PipeShow - S02E01.zh.ass").is_file()
+        assert not (delivered_dir / "PipeShow.S02E01.srt").exists()
+        # Workspaces cleaned after delivery.
+        work_root = subs_dir / "base" / ".media-downloader-work"
+        assert not any(p.is_dir() for p in work_root.iterdir()) if work_root.is_dir() else True
+
+        # Doctor must include subs checks without failing for missing optional tools.
+        doctor_payload = json.loads(run([
+            sys.executable, str(SCRIPT), "doctor",
+        ], env={k: v for k, v in env.items() if k != "MEDIA_DOWNLOADER_OFFLINE"}).stdout)
+        check_names = {item["name"] for item in doctor_payload["checks"]}
+        assert "subs" in check_names and "subs:tool:opencc" in check_names
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.4.14 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.5.0 (config schema 1)"
+        assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
             assert command_help in root_help, root_help
@@ -1744,7 +2098,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.4.14"
+            assert doctor_payload["version"] == "0.5.0"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -1882,7 +2236,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.4.14" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.5.0" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

@@ -159,7 +159,33 @@ brew install ffmpeg aria2 yt-dlp
 
 yt-dlp 来源不写 `--format` 时选择最佳可用流；需要限制质量时可使用 `--format "bv*[height<=720]+ba/b[height<=720]"`。它只控制下载源，不决定流水线是否转码：默认转码 profile 决定最终 MP4，`--no-transcode` 则保留 yt-dlp 下载后的编码和容器。播放列表及 Bilibili 分 P/合集必须使用 `--type tv --playlist`，并在核实顺序后从 `--season`/`--episode` 开始映射。
 
-`--write-subs` 只对 yt-dlp 来源生效：下载手动/自动外挂字幕、转换为 `srt` 并随媒体一起整理，源没有字幕时跳过；`--sub-langs` 必须与它一起使用，用逗号分隔语言代码（如 `zh-CN,en`），默认取 `metadata.subtitleLanguages`、元数据语言或 `zh-CN`。项目不接入任何第三方字幕库。
+`--write-subs` 只对 yt-dlp 来源生效：下载手动/自动外挂字幕、转换为 `srt` 并随媒体一起整理，源没有字幕时跳过；`--sub-langs` 必须与它一起使用，用逗号分隔语言代码（如 `zh-CN,en`），默认取 `metadata.subtitleLanguages`、元数据语言或 `zh-CN`。`--write-subs` 本身不访问第三方字幕库；第三方字幕补全由独立的可选 `subs` 子系统负责。
+
+### 字幕补全子系统（`subs`）
+
+`subs` 默认关闭（私有 `config.json` 中 `subs.enabled: false`），只使用 JSON 配置，核心代码不写死任何站点域名、账号或密钥。
+
+```bash
+# 只生成计划（不写任何状态文件、不写任何字幕文件）
+./run.sh subs "剧名" "/path/to/Show.S01E01.mkv" --type tv --dry-run
+
+# 处理整个文件夹或指定已入库剧集目录（建议先看 dry-run 结果）
+./run.sh subs "剧名" "/path/to/剧名 (2026)" --type tv --season 1 --allow-mt
+
+# 指定或排除字幕源
+./run.sh subs "片名" "/path/to/movie.mkv" --type movie --providers local_cache,opensubtitles --exclude subhd --dry-run
+
+# 在下载/整理主流程完成后顺手补字幕（沿用默认转码/归档/downloadDir 交付与缓存清理规则）
+./run.sh adopt "剧名" "/path/to/episodes" --type tv --sub-auto --no-transcode
+```
+
+核心规则与安全边界：
+
+- **命名与语言标记**：字幕紧贴最终视频命名为 `<视频文件名>.<标准语言码>.<格式>`（例如 `Show.zh.ass`，开启 `zh_srt` 时附带 `zh-Hans.srt`）。机翻字幕绝不使用 `.zh-MT.ass` 这类非标准标记，机翻信息记录在 `manifest.json` 和 ASS 标题中。`und` 和粤语 `zh-HK` 不会被误认成简中。
+- **已有字幕判定与质量闸门**：内嵌/外挂的 `forced` 轨、纯片名/歌曲提示轨、PGS/DVD/VobSub 图片轨均不算完整中文字幕。候选字幕需通过中文文本层 CJK 占比、按时间区间并集计算的对白覆盖率、末条与片长容差三项闸门。自动识别 UTF-8/UTF-16/GB18030/Big5 并转 UTF-8，过滤推广广告行；`zh-TW` 仅在 `opencc tw2sp` 可用时转简（缺工具时宁可跳过也不冒充简中）。
+- **时间轴三段检测**：有完整英文参考轨时，采用顺序跟踪区分固定偏移（自动平移）、FPS 线性漂移（拒绝直接平移，标记 `linear_drift`）和剪辑错版（拒绝并换下一个候选，标记 `version_mismatch`）。无英文参考轨时回退片长与末条容差校验，并在 manifest 标明依据。
+- **字幕源与验证码熔断**：在私有 `config.json` 的 `subs.providers` 中配置 `local_cache`、`api`、`web_cookie`、`web_mt`。密钥只从环境变量读取，Cookie 文件必须通过私有权限检查。遇到 HTTP `401/402/403/429/503`、预期数据却返回 HTML、或 Turnstile/hCaptcha/reCAPTCHA 特征时立即熔断该源并写入 `stateDir/subs/` 冷却状态，并发任务自动跳过；**绝不自动过验证码**。全部源失败时写入 `manual_required` 清单；用户手动下载放进 `dropInDir` 后下次运行自动匹配、校验并落盘。
+- **与整理/归档流程配合**：在 `ingest`/`adopt`/`organize` 加 `--sub-auto` 时，字幕写入工作区 `outputRoot` 的 `Season XX/` 下，随 `archive()` 一起交付到 NAS 目标或 `downloadDir` 并清理缓存。字幕没找到默认不拖垮已经转好的视频（`subs.strict: true` 可改为强制）。默认 `noClobber` 不覆盖不同字幕；只有满足 `allowUpgradeFromMt` 且 manifest 记录 `machineTranslated: true`、磁盘 SHA-256 未变化时才替换旧机翻字幕，并先把备份保存到媒体库之外。
 
 默认 Plex 电视剧模板在取得可靠单集标题时命名为 `剧名 - S01E03 - 单集标题.ext`；没有标题则保持 `剧名 - S01E03.ext`。同一个标题和该集自己的来源 ID 写入单集 NFO；`tvshow.nfo` 只保存整部剧资料，不重复塞入全季集数清单。元数据查询默认按需启用：`metadata.provider: "none"` 会禁用所有 provider 请求，省略 `metadata` 配置也不会隐式访问 TVMaze。若 `metadata.requireArtwork` 开启但找不到海报，可用 `--allow-missing-artwork` 对单次任务放行；它不会修改私有配置。`provider: "tmdb"` 仍默认保留 TVMaze fallback；省略 provider 时需显式设置 `tvFallback: "tvmaze"` 才启用。TMDB、TVMaze fallback、Jackett 和 Prowlarr 都是可选项，缺少凭据不会阻塞直链、本地文件或网页媒体主流程。
 

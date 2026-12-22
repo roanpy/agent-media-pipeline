@@ -26,6 +26,7 @@ It works without a NAS, a media server, Docker, or an `*Arr` stack. Archive targ
 | Explicit processing choices | TV/movie defaults with per-task transcode, organize, playlist, source-quality, authenticated-session, and archive overrides |
 | Plex-ready output | Movie and TV naming (including optional episode titles), per-show/per-episode NFO, subtitles, episode thumbnails, poster, fanart, banner, and clear logo assets |
 | Safe existing-library repair | Preview one show's folder, then repair episode names and per-episode NFO from reliable metadata without clobbering conflicts |
+| Subtitle acquisition (`subs`) | Optional, off-by-default subsystem for local caches/drop-ins, configurable API/Cookie/MT subtitle providers, persistent challenge circuit-breaking, quality gates, and MT upgrades with backup |
 | Local delivery or archival | Deliver finished Plex folders to `downloadDir`, or preflight and atomically merge/archive them into an existing library target |
 | Safety and recovery | Private configuration, redacted sources, task locks, resumable workspaces, no-clobber archival, SHA-256 checks, safe stop, and mounted-volume checks |
 
@@ -159,7 +160,33 @@ The review window is optional and bounded; ordinary CLI runs do not wait. An age
 
 For yt-dlp sources, omit `--format` for the best available streams or set a ceiling such as `--format "bv*[height<=720]+ba/b[height<=720]"`. This controls source selection only. The default transcode profile determines the final MP4 output; `--no-transcode` preserves yt-dlp's downloaded codecs and container. Playlists and Bilibili multi-part collections require `--type tv --playlist` and are mapped in confirmed playlist order from `--season`/`--episode`.
 
-`--write-subs` is valid only for yt-dlp sources. It downloads manual/auto external subtitle tracks, converts them to `srt`, and carries them through organize/transcode as same-stem sidecars; sources without subtitles are skipped. `--sub-langs` requires `--write-subs`, takes comma-separated codes (e.g. `zh-CN,en`), and defaults to `metadata.subtitleLanguages`, metadata language, then `zh-CN`. No third-party subtitle provider is contacted.
+`--write-subs` is valid only for yt-dlp sources. It downloads manual/auto external subtitle tracks, converts them to `srt`, and carries them through organize/transcode as same-stem sidecars; sources without subtitles are skipped. `--sub-langs` requires `--write-subs`, takes comma-separated codes (e.g. `zh-CN,en`), and defaults to `metadata.subtitleLanguages`, metadata language, then `zh-CN`. `--write-subs` itself never contacts third-party subtitle libraries; optional external subtitle acquisition is handled separately by the `subs` subsystem.
+
+### Subtitle subsystem (`subs`)
+
+The `subs` subsystem is disabled by default (`subs.enabled: false` in `config.json`) and uses JSON configuration only, with no hardcoded credentials or mandatory subtitle provider.
+
+```bash
+# Dry-run plan (no state files written, no subtitle files written)
+./run.sh subs "Show Name" "/path/to/Show.S01E01.mkv" --type tv --dry-run
+
+# Process a folder or sweep an existing show directory (never apply blindly without reviewing dry-run)
+./run.sh subs "Show Name" "/path/to/Show Name (2026)" --type tv --season 1 --allow-mt
+
+# Sweep with explicit provider selection / exclusions
+./run.sh subs "Show Name" "/path/to/media" --type movie --providers local_cache,opensubtitles --exclude subhd --dry-run
+
+# Allow automatic subtitle search during a normal pipeline run (default mode/profile settings still apply)
+./run.sh adopt "Show Name" "/path/to/episodes" --type tv --sub-auto --no-transcode
+```
+
+Key behaviors and safety boundaries:
+
+- **Language & naming**: files are written next to the final video as `<VideoStem>.<langTag>.<ext>` (for example `Show.zh.ass` plus optional `zh_srt` on `zh-Hans`). Machine-translated subtitles never use nonstandard tags such as `.zh-MT.ass`; MT provenance lives in the manifest and ASS header. Cantonese `zh-HK` and untagged `und` tracks are never silently treated as Simplified Chinese.
+- **Completeness & quality gates**: embedded and external forced tracks, signs-only tracks, and bitmap subtitles (PGS/DVD/VobSub `.sup`/`.sub`) do not count as complete Chinese subtitles. Candidates must pass a Chinese-layer CJK ratio check, union-based dialogue time coverage, and end-time tolerance. Big5/GB18030/UTF-8/UTF-16 encodings are normalized to UTF-8 after filtering obvious ad cues, and `zh-TW` to Simplified conversion uses `opencc tw2sp` when available (otherwise skipped with a recorded reason, never mislabeled).
+- **Timeline checks**: with a complete English reference track, segmented cue-offset tracking distinguishes constant offsets (shifted safely), linear FPS drift (rejected for constant shifting; optional external aligners are not invoked unless explicitly enabled), and cut/version mismatch (rejected and next candidate tried). Sources without an English reference fall back to duration/end-delta checks and record `referenceBasis`.
+- **Providers & circuit breaking**: configure providers under `subs.providers` in private `config.json` (`local_cache`, `api`, `web_cookie`, `web_mt`). Secrets come only from environment variables (`apiKeyEnv`) or private `0600` cookie files (`cookieFile` validated via `require_private_input`). HTTP 401/402/403/429/503, HTML instead of expected subtitle/API content, or Turnstile/hCaptcha/reCAPTCHA markers trip a persistent cooldown breaker stored under `stateDir/subs/` so concurrent jobs skip the source. CAPTCHAs are never solved automatically. When nothing qualifies, items are listed in `manual_required` with search hints; user-downloaded files placed in `dropInDir` are automatically matched and validated on the next run.
+- **Archival, no-clobber & MT upgrades**: inside `ingest`/`adopt`/`organize` with `--sub-auto`, subtitles are placed in the pipeline's `outputRoot` (`Season XX/`) *before* `archive()`, so normal target archiving, `--no-archive` delivery to `downloadDir`, and cache cleanup apply together. A missing subtitle does not fail an already finished video unless `subs.strict: true`. Existing different subtitles are never overwritten (`noClobber`). Replacing a previous MT subtitle requires `allowUpgradeFromMt: true` (or `--allow-upgrade-from-mt`), a matching manifest `machineTranslated: true` record and SHA-256 match on disk, and saves a backup outside the media library first. `subs.strict`, `ocrMode: "auto"` (optional local `tesseract` check when soft subs are absent before MT), and offline `doctor` checks (`subs`, `subs:tool:*`) are included.
 
 The default Plex TV template appends a verified per-episode title when available: `Show - S01E03 - Episode title.ext`. With no reliable title it keeps `Show - S01E03.ext`. The same title and episode-specific provider ID are written to the sibling episode NFO; `tvshow.nfo` remains show-level and does not embed the episode catalogue. Metadata lookups are opt-in: `metadata.provider: "none"` disables all provider requests, and omitting the metadata block does not trigger an implicit TVMaze request. If `metadata.requireArtwork` is enabled but no poster is found, use `--allow-missing-artwork` for a one-task exception; it does not modify the private config. `provider: "tmdb"` retains the TVMaze fallback by default; an omitted provider needs an explicit `tvFallback: "tvmaze"` to enable it. TMDB, TVMaze fallback, Jackett, and Prowlarr are optional; missing credentials do not block direct/local/web ingest.
 

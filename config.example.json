@@ -139,5 +139,117 @@
     "ignore": ["全39集", "更新至"],
     "replace": [{"from": "第12话", "to": "E12"}],
     "episodeOffset": [{"pattern": "(?i)shows?-name", "offset": 50}]
+  },
+  "subs": {
+    "enabled": false,
+    "autoAfterProcess": false,
+    "outputFormats": [
+      "bilingual_ass"
+    ],
+    "languageTagStyle": "zh",
+    "secondaryLanguageTag": "zh-Hans",
+    "playerProfile": "plex",
+    "noClobber": true,
+    "allowUpgradeFromMt": false,
+    "allowMt": false,
+    "acceptZhTw": true,
+    "fontName": "PingFang SC",
+    "fontSize": 52,
+    "marginV": 36,
+    "ocrMode": "auto",
+    "providers": {
+      "local_cache": {
+        "name": "local_cache",
+        "enabled": true,
+        "type": "local_cache",
+        "priority": 1,
+        "media": [
+          "movie",
+          "tv"
+        ],
+        "auth": {
+          "type": "none"
+        },
+        "rateLimitSeconds": 0,
+        "onChallenge": "circuit_break"
+      },
+      "opensubtitles": {
+        "name": "opensubtitles",
+        "enabled": false,
+        "type": "api",
+        "apiFlavor": "opensubtitles",
+        "baseUrl": "https://api.opensubtitles.com/api/v1",
+        "media": [
+          "movie",
+          "tv"
+        ],
+        "priority": 2,
+        "auth": {
+          "type": "api_key_header",
+          "apiKeyEnv": "OPENSUBTITLES_API_KEY",
+          "authHeader": "Api-Key"
+        },
+        "rateLimitSeconds": 3,
+        "dailyBudget": 20,
+        "onChallenge": "circuit_break",
+        "cooldownSeconds": 3600
+      },
+      "assrt": {
+        "name": "assrt",
+        "enabled": false,
+        "type": "api",
+        "baseUrl": "https://api.assrt.net/v1",
+        "media": [
+          "movie",
+          "tv"
+        ],
+        "priority": 3,
+        "auth": {
+          "type": "token_param",
+          "apiKeyEnv": "ASSRT_TOKEN",
+          "tokenParam": "token"
+        },
+        "rateLimitSeconds": 3,
+        "dailyBudget": 60,
+        "onChallenge": "circuit_break",
+        "apiFlavor": "assrt"
+      },
+      "subhd": {
+        "name": "subhd",
+        "enabled": false,
+        "type": "web_cookie",
+        "baseUrl": "https://subhd.tv",
+        "media": [
+          "movie",
+          "tv"
+        ],
+        "priority": 4,
+        "searchUrlTemplate": "https://subhd.tv/search?q={query}",
+        "auth": {
+          "type": "cookie_file",
+          "cookieFile": ""
+        },
+        "rateLimitSeconds": 6,
+        "onChallenge": "circuit_break",
+        "cooldownSeconds": 7200
+      },
+      "subtitlecat": {
+        "name": "subtitlecat",
+        "enabled": false,
+        "type": "web_mt",
+        "baseUrl": "https://www.subtitlecat.com",
+        "media": [
+          "movie",
+          "tv"
+        ],
+        "priority": 9,
+        "searchUrlTemplate": "https://www.subtitlecat.com/index.php?search={query}",
+        "auth": {
+          "type": "none"
+        },
+        "rateLimitSeconds": 5,
+        "onChallenge": "circuit_break"
+      }
+    }
   }
 }

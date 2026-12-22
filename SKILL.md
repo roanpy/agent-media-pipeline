@@ -1,6 +1,6 @@
 ---
 name: agent-media-pipeline
-description: Discover authorized media through Jackett, Torznab/Prowlarr, or public web sources; review candidates; acquire local files, torrents, direct links, YouTube/Bilibili videos, playlists, and available source subtitles; transcode with TV/movie defaults or preserve the original container and MKV subtitle streams; generate Plex-compatible naming, NFO, show/season/episode artwork, and external subtitles; safely preview or repair existing TV episode names/NFO; deliver locally with cache cleanup; and optionally archive to a local folder, external drive, or NAS. Use for agent-guided media search, download, subtitle handling, organization, metadata, library repair, status, resume, and safe stop workflows.
+description: Discover authorized media through Jackett, Torznab/Prowlarr, or public web sources; review candidates; acquire local files, torrents, direct links, YouTube/Bilibili videos, playlists, and available source subtitles; transcode with TV/movie defaults or preserve the original container and MKV subtitle streams; generate Plex-compatible naming, NFO, show/season/episode artwork, and external subtitles; optionally find and install missing Chinese subtitles via configurable providers with quality gates and challenge circuit-breaking; safely preview or repair existing TV episode names/NFO; deliver locally with cache cleanup; and optionally archive to a local folder, external drive, or NAS. Use for agent-guided media search, download, subtitle search/completion/repair/MT upgrade, subtitle handling, organization, metadata, library repair, status, resume, and safe stop workflows.
 ---
 
 # Agent Media Pipeline
@@ -37,6 +37,7 @@ Separate agent judgment from deterministic execution. The agent searches, verifi
 5. After authorization, run `ingest`. Use `--candidate` for cached structured results and a URL for web/direct sources.
    - For YouTube/Bilibili, issue one `ingest --playlist` command. Never run raw yt-dlp and then manually schedule `adopt`; the pipeline must continue through processing, NFO/artwork, delivery/archive, and cleanup under one task/status record. Explicit episode markers such as SxxExx, EPxx, E##, or Chinese forms are retained; otherwise the playlist position is authoritative, not yt-dlp's leading filename ordinal.
    - Add `--write-subs` (optionally `--sub-langs "zh-CN,en"`) only for yt-dlp web sources that provide subtitles. Never pass `--sub-langs` alone. Unavailable subtitle tracks are skipped; no third-party subtitle service is contacted.
+   - When the user asks for a general Chinese subtitle search (local media, torrents, or post-download gaps), use `subs` (dry-run first) or add `--sub-auto` to `adopt`/`organize`/`ingest`. Do not confuse `--write-subs` (yt-dlp site captions only) with `subs`.
    - TV names with explicit SxxExx/EPxx/E##/Chinese episode tokens are recognized. A leading 1–3 digit number followed by a separator (for example `01.1080p`) is a heuristic episode number and uses `--season`; confirm ambiguous title-led names such as `12.Monkeys.1995` before adopting or repairing. If no episode token is recognizable, supply `--season`/`--episode` for a single-file task.
    - Split unsupported multi-episode files before processing.
    - Prefer one task per show: one `adopt` for a local directory, one `ingest --playlist` for a playlist. If episodes must be split, use `--merge` and consistent metadata/profile/target settings. Prefer serial execution for tasks sharing a TV folder to reduce shared artwork/NFO contention; separate shows can run concurrently.
@@ -56,6 +57,8 @@ For an existing TV show folder, run `repair` without `--apply` first and show th
 - “Process this local episode folder, complete titles, NFO, poster, and fanart, then organize it for Plex.”
 - “Search for authorized sources for this show and show me candidates before downloading.”
 - “Process this with the defaults.” Use `defaultModes.tv|movie` without another mode question once the media type is known.
+- “给这部剧补字幕 / 帮我找中文字幕” → Run `./run.sh subs "<Title>" "<Path>" --type tv --dry-run` first, show planned sources and `manual_required` items, then run without `--dry-run` after confirmation. Pass `--allow-mt` only when the user accepts machine-translated subtitles.
+- “把之前的机翻字幕升级成官方字幕” → Use `--allow-upgrade-from-mt` (requires manifest `machineTranslated: true` and unchanged SHA-256); old files are backed up outside the media library before atomic replacement.
 
 Run `./run.sh --help` or a command-specific `--help` for the CLI contract.
 
@@ -148,6 +151,16 @@ chmod 600 /private/tmp/source-url
 ./run.sh organize "Show Name" "/path/to/Show.S01E02.mkv" --type tv \
   --metadata "/path/to/metadata.json" --target tv-library
 
+# Search, validate, and install missing Chinese subtitles (dry-run first; never bypasses CAPTCHAs)
+./run.sh subs "Show Name" "/path/to/Show.S01E01.mkv" --type tv --dry-run
+./run.sh subs "Show Name" "/path/to/Show.S01E01.mkv" --type tv
+./run.sh subs "Movie Name" "/path/to/movie.mkv" --type movie --providers local_cache,opensubtitles --exclude subhd
+./run.sh subs "Show Name" "/path/to/show" --type tv --season 1 --allow-mt --allow-upgrade-from-mt
+./run.sh subs --sweep --target tv-library --type tv --dry-run
+
+# Automatically fill missing Chinese subtitles as part of the main pipeline
+./run.sh adopt "Show Name" "/path/to/episodes" --type tv --no-transcode --sub-auto --offline
+
 # Preview, inspect, and stop
 ./run.sh ingest "Show Name" "magnet:?xt=urn:btih:..." --type tv --dry-run
 ./run.sh check "Show Name (2026)"
@@ -171,7 +184,10 @@ Archive performs a complete conflict preflight before copying and rejects an out
 - Omit `--format` for yt-dlp's best available selection. Use a selector such as `bv*[height<=720]+ba/b[height<=720]` for a ceiling, or exact format IDs reported by `probe`. A source selector does not decide pipeline transcoding.
 - Let the configured default profile decide the final container; transcode profiles support only MP4 or MKV, and the example/current defaults use MP4. `--no-transcode` preserves downloaded codecs/container. Run `profiles` before naming a profile because private deployments may not contain every example profile.
 - `--cookies` takes a supported browser spec (`chrome`, `firefox`, `edge`, `safari`, `brave`, `chromium`, `opera`, `vivaldi`, `whale`) or a current-user-owned `0600` Netscape cookies.txt path. Use it only for the user's authorized session when YouTube bot checks or Bilibili login/quality restrictions require authentication. Do not export, log, copy, or commit cookies, and do not attempt to bypass DRM, CAPTCHA, membership, or regional controls.
-- `--write-subs` downloads external manual/auto subtitle tracks with the yt-dlp media, converts them to `srt`, and carries them through organize/transcode as same-stem sidecar files. `--sub-langs` requires `--write-subs`, takes comma-separated codes, and defaults to `metadata.subtitleLanguages`, then metadata language, then `zh-CN`. No third-party subtitle provider is contacted.
+- `--write-subs` downloads external manual/auto subtitle tracks with the yt-dlp media, converts them to `srt`, and carries them through organize/transcode as same-stem sidecar files. `--sub-langs` requires `--write-subs`, takes comma-separated codes, and defaults to `metadata.subtitleLanguages`, then metadata language, then `zh-CN`. `--write-subs` itself never contacts third-party subtitle providers.
+- `subs` (optional, `subs.enabled: false` by default) finds and installs missing Chinese text subtitles from configured `subs.providers` in private `config.json` (`local_cache`, `api`, `web_cookie`, `web_mt`). Secrets come only from environment variables (`apiKeyEnv`) or private `0600` cookie files (`cookieFile`); never place keys in URLs or configs. It checks local cache and `dropInDir` first, then enabled providers by `priority`. HTTP 401/402/403/429/503, unexpected `text/html`, or CAPTCHA/Turnstile markers trip a persistent cooldown circuit breaker under `stateDir/subs/`; CAPTCHAs are never solved automatically. Unfulfilled titles are recorded in `manual_required` with search hints and can be resolved by dropping subtitles into `dropInDir`.
+- `subs` validates candidates with language/forced/bitmap checks, Chinese-layer CJK ratio, dialogue interval-union coverage, end-time tolerance, Big5/GB18030-safe UTF-8 decoding, ad-cue filtering, optional `opencc tw2sp` conversion (never silently labels Traditional as Simplified when `opencc` is missing), and segmented timeline checks (constant offset shift vs FPS `linear_drift` vs cut `version_mismatch`). Output names always use standard player language tags (`<VideoStem>.<langTag>.ass`), never `.zh-MT.ass`. `--dry-run` writes neither subtitle files nor state files.
+- Inside `ingest`/`adopt`/`organize`, `--sub-auto` (or `subs.autoAfterProcess: true`) runs after organize/transcode and before `archive()`, writing into `outputRoot`'s `Season XX/` so archive targets or `downloadDir` receive video and subtitles together and the cache is cleaned. Missing subtitles are reported as `manual_required` without failing a finished video unless `subs.strict` is true. `noClobber` protects all non-MT existing subtitles; MT upgrades require `allowUpgradeFromMt` (or `--allow-upgrade-from-mt`), a manifest `machineTranslated: true` record, and a matching on-disk SHA-256, with a backup saved outside the media library.
 - Metadata and remote artwork requests require DNS-resolved public destinations and reject cross-host or HTTPS downgrade redirects; configured API credentials cannot be forwarded to another host. Direct local artwork paths and explicitly configured local indexers remain supported.
 - `--no-archive` needs no library target or NAS. Transcoding/organization, NFO, and artwork still run. With `downloadDir`, output is validated and copied to `downloadDir/<Plex folder>` before the owned cache is removed; `--keep-work` retains it. Without `downloadDir`, the Plex-ready folder remains in the owned workspace for backward compatibility. Status `targetPath` always identifies the final output.
 - `--no-deliver` implies `--no-archive`, ignores configured `downloadDir` for that task, and retains the Plex-ready folder/workspace. Use it only when the user explicitly wants no transfer and no cleanup of that task workspace.

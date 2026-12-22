@@ -26,13 +26,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 
 
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.4.14"
+VERSION = "0.5.0"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -356,6 +357,7 @@ def validate_config(data: dict) -> None:
             raise RuntimeError(f"customWords.episodeOffset 项无效: {item}") from exc
         if not -10000 <= offset <= 10000:
             raise RuntimeError(f"customWords.episodeOffset 偏移超出范围: {offset}")
+    validate_subs_config(data.get("subs", {}))
 
 
 def load_config() -> dict:
@@ -3757,6 +3759,2390 @@ def command_repair(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Subtitle subsystem (subs)
+# ---------------------------------------------------------------------------
+
+SUBS_PROVIDER_TYPES = {"local_dir", "local_cache", "api", "web_cookie", "web_mt"}
+SUBS_AUTH_TYPES = {"none", "api_key_header", "bearer_token", "token_param", "cookie_file"}
+SUBS_FORMATS = {"bilingual_ass", "zh_srt"}
+SUBS_CHALLENGE_CODES = {401, 402, 403, 429, 503}
+SUBS_CHALLENGE_MARKERS = ("turnstile", "hcaptcha", "g-recaptcha", "recaptcha", "微信验证", "安全验证", "cf-chl-")
+SUBS_BITMAP_CODECS = {"hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub", "dvb_subtitle", "xsub", "ass_bitmap"}
+SUBS_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+SUBS_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+SUBS_PRIVATE_USE_RE = re.compile(r"[\ue000-\uf8ff\U000f0000-\U0010ffff]")
+SUBS_SUFFIX_TAG_RE = re.compile(r"(?i)^(zh(?:[-_](?:cn|tw|hk|hans|hant))?|zho|chi)$")
+SUBS_VARIANT_TOKENS = {
+    "director's cut": "directors", "directors cut": "directors", "director cut": "directors",
+    "extended": "extended", "extended cut": "extended", "unrated": "unrated", "imax": "imax", "theatrical": "theatrical",
+}
+SUBS_ZH_HK_HINTS = ("粤语", "粵語", "港式", "广东话", "廣東話", "cantonese")
+SUBS_AD_PATTERNS = (
+    re.compile(r"(?i)www\.[a-z0-9-]+\.(?:com|net|org|cc|me|io|tv)\b"),
+    re.compile(r"(?:最新电影|蓝光电影|高清影视|字幕组官网|影视天堂|电影天堂)[^\n]{0,20}(?:下载|网址|www\.)"),
+)
+
+
+def default_subs_config() -> dict:
+    return {
+        "enabled": False,
+        "autoAfterProcess": False,
+        "outputFormats": ["bilingual_ass"],
+        "languageTagStyle": "zh",
+        "secondaryLanguageTag": "zh-Hans",
+        "playerProfile": "plex",
+        "noClobber": True,
+        "allowUpgradeFromMt": False,
+        "allowMt": False,
+        "acceptZhTw": True,
+        "fontName": "PingFang SC",
+        "fontSize": 52,
+        "marginV": 36,
+        "cjkRatioMin": 0.6,
+        "coverageMin": 0.8,
+        "maxEndDeltaSeconds": 90.0,
+        "correlationMin": 0.35,
+        "ocrMode": "auto",
+        "assumeHardSubWhenOcrUnavailable": False,
+        "retries": 2,
+        "cooldownSeconds": 3600,
+        "strict": False,
+        "allowExternalAligner": False,
+        "providers": {},
+    }
+
+
+def subs_settings(config: dict) -> dict:
+    merged = default_subs_config()
+    raw = config.get("subs", {})
+    if isinstance(raw, dict):
+        merged.update(raw)
+        providers = dict(raw.get("providers") or {}) if isinstance(raw.get("providers"), dict) else {}
+        merged["providers"] = providers
+    return merged
+
+
+def subs_state_dir(config: dict) -> Path:
+    base_root = resolve_path(os.environ.get("MEDIA_DOWNLOADER_BASE_DIR") or config.get("baseDir") or (SKILL_DIR / "work"))
+    state_root = resolve_path(os.environ.get("MEDIA_DOWNLOADER_STATE_DIR") or config.get("stateDir") or (base_root / ".state"))
+    return state_root / "subs"
+
+
+def subs_cache_dir(config: dict, settings: dict) -> Path:
+    return resolve_path(settings["cacheDir"]) if settings.get("cacheDir") else subs_state_dir(config) / "cache"
+
+
+def subs_drop_in_dir(config: dict, settings: dict) -> Path:
+    return resolve_path(settings["dropInDir"]) if settings.get("dropInDir") else subs_state_dir(config) / "drop-in"
+
+
+def subs_backup_dir(config: dict, settings: dict) -> Path:
+    return resolve_path(settings["backupDir"]) if settings.get("backupDir") else subs_state_dir(config) / "backups"
+
+
+def subs_manifest_path(config: dict) -> Path:
+    return subs_state_dir(config) / "manifest.json"
+
+
+def subs_provider_state_path(config: dict) -> Path:
+    return subs_state_dir(config) / "provider-state.json"
+
+
+def subs_manual_path(config: dict) -> Path:
+    return subs_state_dir(config) / "manual-required.json"
+
+
+def validate_subs_config(subs: dict) -> None:
+    if not isinstance(subs, dict):
+        raise RuntimeError("subs 必须是对象")
+    for key in ("enabled", "autoAfterProcess", "noClobber", "allowUpgradeFromMt", "allowMt", "acceptZhTw", "strict", "allowExternalAligner"):
+        if key in subs and not isinstance(subs[key], bool):
+            raise RuntimeError(f"subs.{key} 必须是布尔值")
+    formats = subs.get("outputFormats", ["bilingual_ass"])
+    if not isinstance(formats, list) or not formats or any(item not in SUBS_FORMATS for item in formats):
+        raise RuntimeError(f"subs.outputFormats 只能是 {sorted(SUBS_FORMATS)} 的非空数组")
+    if subs.get("languageTagStyle", "zh") not in {"zh", "chi", "zho", "zh-CN"}:
+        raise RuntimeError("subs.languageTagStyle 必须是 zh、chi、zho 或 zh-CN")
+    for key, minimum, maximum in (
+        ("fontSize", 1, 300), ("marginV", 0, 1000), ("cooldownSeconds", 1, 864000), ("retries", 0, 5),
+    ):
+        if key in subs and (not isinstance(subs[key], int) or isinstance(subs[key], bool) or not minimum <= subs[key] <= maximum):
+            raise RuntimeError(f"subs.{key} 超出范围 {minimum}-{maximum}")
+    providers = subs.get("providers", {})
+    if not isinstance(providers, dict):
+        raise RuntimeError("subs.providers 必须是对象")
+    for name, provider in providers.items():
+        if not isinstance(provider, dict) or not isinstance(provider.get("type"), str) or provider["type"] not in SUBS_PROVIDER_TYPES:
+            raise RuntimeError(f"subs.providers.{name}.type 无效")
+        if not isinstance(provider.get("enabled", False), bool):
+            raise RuntimeError(f"subs.providers.{name}.enabled 必须是布尔值")
+        priority = provider.get("priority", 100)
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            raise RuntimeError(f"subs.providers.{name}.priority 必须是整数")
+        media = provider.get("media", ["movie", "tv"])
+        if not isinstance(media, list) or any(item not in {"movie", "tv"} for item in media):
+            raise RuntimeError(f"subs.providers.{name}.media 只能包含 movie/tv")
+        if "baseUrl" in provider and provider["baseUrl"]:
+            parsed = urllib.parse.urlsplit(str(provider["baseUrl"]))
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+                raise RuntimeError(f"subs.providers.{name}.baseUrl 必须是无凭据 HTTP(S) URL")
+        auth = provider.get("auth", {"type": "none"})
+        if not isinstance(auth, dict) or auth.get("type", "none") not in SUBS_AUTH_TYPES:
+            raise RuntimeError(f"subs.providers.{name}.auth.type 无效")
+        if auth.get("type") == "cookie_file":
+            if "cookieFile" in auth and not isinstance(auth.get("cookieFile"), str):
+                raise RuntimeError(f"subs.providers.{name}.auth.cookieFile 必须是路径字符串")
+        on_challenge = provider.get("onChallenge", "circuit_break")
+        if on_challenge != "circuit_break":
+            raise RuntimeError(f"subs.providers.{name}.onChallenge 只支持 circuit_break")
+
+
+def subs_format_timestamp(seconds: float, separator: str = ",") -> str:
+    milliseconds = max(0, int(round(seconds * 1000)))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    secs, ms = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{separator}{ms:03d}"
+
+
+def subs_parse_timestamp(value: str) -> float:
+    match = re.fullmatch(r"\s*(\d{1,3}):(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*", value)
+    if not match:
+        raise ValueError(f"无效字幕时间戳: {value}")
+    hours, minutes, secs, fraction = (int(part) for part in match.groups())
+    millis = fraction if len(match.group(4)) == 3 else fraction * 10
+    return hours * 3600 + minutes * 60 + secs + millis / 1000.0
+
+
+def subs_strip_ass_tags(text: str) -> str:
+    clean = SUBS_ASS_TAG_RE.sub("", text.replace("\\N", "\n").replace("\\n", "\n")).strip()
+    return clean
+
+
+def subs_is_sound_effect(text: str) -> bool:
+    plain = re.sub(r"\s+", "", text)
+    if not plain:
+        return True
+    if re.fullmatch(r"[\[\(【]?[♪♫♬～~\-—·\s]+[\]\)】]?", plain):
+        return True
+    return bool(re.fullmatch(r"[\[\(【](?:music|applause|laughter|noise|sfx|sound|音乐|掌声|笑声|音效|嘈杂声)[^\]\)】]{0,12}[\]\)】]", plain, re.I))
+
+
+def subs_parse_srt(text: str) -> list[dict]:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    blocks = re.split(r"\n{2,}", normalized.strip()) if normalized.strip() else []
+    cues = []
+    for block in blocks:
+        lines = block.splitlines()
+        index = 0
+        if lines and "-->" not in lines[0]:
+            index = 1
+        if index >= len(lines) or "-->" not in lines[index]:
+            continue
+        timing = lines[index].split("-->")
+        try:
+            start = subs_parse_timestamp(timing[0].strip().split()[0])
+            end = subs_parse_timestamp(timing[1].strip().split()[0])
+        except ValueError:
+            continue
+        body = "\n".join(lines[index + 1:]).strip()
+        if end > start and body:
+            cues.append({"start": start, "end": end, "text": body})
+    return cues
+
+
+def subs_parse_ass(text: str) -> tuple[dict, list[dict]]:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    info: dict[str, str] = {}
+    cues: list[dict] = []
+    section = ""
+    format_fields: list[str] = []
+    for raw_line in normalized.splitlines():
+        line = raw_line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].casefold()
+            continue
+        if section == "script info" and ":" in line and not line.startswith(";"):
+            key, value = line.split(":", 1)
+            info[key.strip().casefold()] = value.strip()
+        elif section == "events" and line.casefold().startswith("format:"):
+            format_fields = [part.strip().casefold() for part in line.split(":", 1)[1].split(",")]
+        elif section == "events" and line.casefold().startswith("dialogue:") and format_fields:
+            payload = line.split(":", 1)[1].strip()
+            max_split = len(format_fields) - 1
+            parts = [part.strip() for part in payload.split(",", max(max_split, 0))]
+            if len(parts) < 3:
+                continue
+            row = dict(zip(format_fields, parts))
+            try:
+                start = subs_parse_timestamp(row.get("start", ""))
+                end = subs_parse_timestamp(row.get("end", ""))
+            except ValueError:
+                continue
+            body = row.get("text", "")
+            if end > start and subs_strip_ass_tags(body):
+                cues.append({"start": start, "end": end, "text": body})
+    return info, cues
+
+
+def subs_parse_text(text: str, extension: str = ".srt") -> tuple[dict, list[dict]]:
+    if extension.lower() in {".ass", ".ssa"} or "[script info]" in text[:4096].casefold():
+        return subs_parse_ass(text)
+    return {}, subs_parse_srt(text)
+
+
+def subs_is_cjk_visual_line(line: str) -> bool:
+    clean = subs_strip_ass_tags(line)
+    return bool(SUBS_CJK_RE.search(clean))
+
+
+def subs_chinese_visual_lines(cues: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for cue in cues:
+        for visual in str(cue["text"]).replace("\\N", "\n").splitlines():
+            if subs_is_cjk_visual_line(visual):
+                lines.append(subs_strip_ass_tags(visual))
+    return lines
+
+
+def subs_cjk_ratio(cues: list[dict]) -> tuple[float, int]:
+    chinese_lines = subs_chinese_visual_lines(cues)
+    text = "".join(chinese_lines)
+    cjk = len(SUBS_CJK_RE.findall(text))
+    counted = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9]", text))
+    ratio = (cjk / counted) if counted else 0.0
+    return ratio, len(chinese_lines)
+
+
+def subs_dialogue_intervals(cues: list[dict], chinese_only: bool = False) -> list[tuple[float, float]]:
+    intervals = []
+    for cue in cues:
+        raw = str(cue["text"])
+        lines = raw.replace("\\N", "\n").splitlines()
+        if chinese_only:
+            relevant = [line for line in lines if subs_is_cjk_visual_line(line)]
+            if not relevant:
+                continue
+            probe = " ".join(subs_strip_ass_tags(line) for line in relevant)
+        else:
+            probe = subs_strip_ass_tags(raw)
+        if not probe or subs_is_sound_effect(probe):
+            continue
+        intervals.append((float(cue["start"]), float(cue["end"])))
+    intervals.sort()
+    merged: list[list[float]] = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def subs_interval_intersection(left: list[tuple[float, float]], right: list[tuple[float, float]]) -> float:
+    total = 0.0
+    i = j = 0
+    while i < len(left) and j < len(right):
+        start = max(left[i][0], right[j][0])
+        end = min(left[i][1], right[j][1])
+        if end > start:
+            total += end - start
+        if left[i][1] <= right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
+def subs_total_duration(intervals: list[tuple[float, float]]) -> float:
+    return sum(end - start for start, end in intervals)
+
+
+def subs_is_full_text_track(track: dict) -> tuple[bool, str]:
+    codec = str(track.get("codec", "")).casefold()
+    ext = "." + str(track.get("sidecarFormat", "")).lstrip(".").lower()
+    if track.get("forced") or str(track.get("language", "")).casefold().endswith("forced"):
+        return False, "forced"
+    if codec in SUBS_BITMAP_CODECS or (codec not in TEXT_SUBTITLE_CODECS and ext not in {".srt", ".ass", ".ssa", ".vtt", ".mks"}):
+        return False, "bitmap"
+    language = str(track.get("language") or "und").casefold()
+    if language == "und":
+        return False, "und"
+    if language not in {"zh", "zho", "chi", "zh-cn", "zh-hans", "zh-tw", "zh-hant", "zh-hk"}:
+        return False, "other_language"
+    return True, "candidate"
+
+
+def subs_classify_inventory(inventory: dict) -> dict:
+    simplified: list[dict] = []
+    traditional: list[dict] = []
+    hk: list[dict] = []
+    und: list[dict] = []
+    bitmaps: list[dict] = []
+    english_refs: list[dict] = []
+    for track in inventory.get("subtitleTracks", []):
+        if track.get("forced"):
+            continue
+        language = str(track.get("language", "und")).casefold()
+        if language.startswith("en") and not track.get("forced"):
+            english_refs.append({"source": "embedded", "track": track})
+        ok, reason = subs_is_full_text_track(track)
+        if reason == "bitmap":
+            bitmaps.append(track)
+            continue
+        if not ok and reason != "und":
+            continue
+        record = {"source": "embedded", "track": track}
+        if language == "zh-hk":
+            hk.append(record)
+        elif language in {"zh-tw", "zh-hant"}:
+            traditional.append(record)
+        elif language == "und":
+            und.append(record)
+        elif ok:
+            simplified.append(record)
+    for sidecar in inventory.get("externalSubtitleFiles", []):
+        ext = sidecar.get("extension", "").lower()
+        if ext in {"sup", "sub", "idx"} or any(s.get("codec", "").casefold() in SUBS_BITMAP_CODECS for s in sidecar.get("tracks", [])):
+            bitmaps.append({"source": "sidecar", "file": sidecar["fileName"]})
+            continue
+        tracks = sidecar.get("tracks") or [{"language": "und", "codec": "subrip" if ext == "srt" else "ass"}]
+        for track in tracks:
+            merged = dict(track)
+            merged["codec"] = "subrip" if ext == "srt" else "ass"
+            merged["sidecarFormat"] = ext
+            language = str(merged.get("language", "und")).casefold()
+            if language.startswith("en"):
+                english_refs.append({"source": "sidecar", "sidecar": sidecar, "track": merged})
+            ok, reason = subs_is_full_text_track(merged)
+            record = {"source": "sidecar", "sidecar": sidecar, "track": merged}
+            if not ok and reason != "und":
+                continue
+            if language == "zh-hk":
+                hk.append(record)
+            elif language in {"zh-tw", "zh-hant"}:
+                traditional.append(record)
+            elif language == "und":
+                und.append(record)
+            else:
+                simplified.append(record)
+    return {
+        "simplified": simplified, "traditional": traditional, "hk": hk, "und": und,
+        "bitmaps": bitmaps, "englishRefs": english_refs,
+    }
+
+
+def subs_extract_embedded_cues(source: Path, track: dict, work_dir: Path) -> list[dict]:
+    delivery = subtitle_delivery(track)
+    if delivery["extension"] == ".mks":
+        return []
+    target = work_dir / f"embedded-{int(track.get('subtitleOrdinal', track.get('ordinal', 0)))}{delivery['extension']}"
+    command = embedded_subtitle_command(source, target, track, 0)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+    if result.returncode != 0 or not target.is_file():
+        return []
+    raw = target.read_bytes()
+    decoded, _ = subs_decode_bytes(raw)
+    _info, cues = subs_parse_text(decoded, delivery["extension"])
+    return cues
+
+
+def subs_sidecar_cues(sidecar: dict) -> list[dict]:
+    path = Path(sidecar["path"])
+    raw = path.read_bytes()
+    decoded, _ = subs_decode_bytes(raw)
+    _info, cues = subs_parse_text(decoded, "." + sidecar.get("extension", "srt"))
+    return cues
+
+
+def subs_detect_zh_variant(text: str) -> str | None:
+    lowered = text[:4000].casefold()
+    if any(hint in lowered for hint in SUBS_ZH_HK_HINTS):
+        return "zh-HK"
+    if re.search(r"(?i)zh[-_]hk|cantonese", lowered):
+        return "zh-HK"
+    if re.search(r"(?i)zh[-_]tw|zh[-_]hant|繁體|繁体", lowered):
+        return "zh-TW"
+    return None
+
+
+def subs_score_decoded(text: str) -> float:
+    if not text.strip():
+        return -1e9
+    replacement = text.count("\ufffd")
+    private_use = len(SUBS_PRIVATE_USE_RE.findall(text))
+    control_chars = sum(1 for ch in text if ord(ch) < 32 and ch not in "\n\r\t")
+    # Penalize rare CJK Extension B+ blocks and PUA heavily: mis-decoded Big5 as GB18030 lands in PUA/rare blocks.
+    rare_cjk = len(re.findall(r"[\U00020000-\U0002ffff\u3400-\u4dbf]", text))
+    common = len(re.findall(r"[的一是在不了有和人这中大来上国为个我它们时到用生说对就子那着也如道想要里好去出会能过所没多看天家学些心都而做可成还小自之因年得你明力动机日开长下于事法者然同现从经题起当家部发当种间命与定把分后内点老重其制身果加最行间代名讲度共门位想她实回理便质据员安指公外且体关结解因少至千话门正条清持张别特包万争流紧空论步进际图细速断满相红处深题极即术北达目照感声空山感]", text))
+    cjk = len(SUBS_CJK_RE.findall(text))
+    return cjk * 1.0 + common * 2.5 - replacement * 200.0 - private_use * 80.0 - control_chars * 20.0 - rare_cjk * 4.0
+
+
+def subs_decode_bytes(raw: bytes) -> tuple[str, str]:
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16"), "utf-16"
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+    candidates = []
+    for encoding in ("gb18030", "big5"):
+        try:
+            decoded = raw.decode(encoding, errors="replace")
+        except UnicodeDecodeError:
+            continue
+        candidates.append((subs_score_decoded(decoded), encoding, decoded))
+    if not candidates:
+        raise RuntimeError("字幕文件编码无法识别")
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    best_score, best_encoding, best_text = candidates[0]
+    if best_score < -1000 or best_text.count("\ufffd") > max(2, len(best_text) * 0.005):
+        raise RuntimeError("字幕文件编码损坏或无法可靠解码")
+    return best_text, best_encoding
+
+
+def subs_filter_ad_cues(cues: list[dict]) -> tuple[list[dict], int]:
+    kept: list[dict] = []
+    removed = 0
+    for cue in cues:
+        plain = subs_strip_ass_tags(str(cue["text"])).strip()
+        is_ad = False
+        if len(plain) <= 80 and "http" in plain.casefold() and SUBS_AD_PATTERNS[0].search(plain):
+            is_ad = True
+        elif len(plain) <= 40 and SUBS_AD_PATTERNS[0].search(plain) and len(plain.split()) <= 3:
+            is_ad = True
+        if is_ad:
+            removed += 1
+        else:
+            kept.append(cue)
+    return kept, removed
+
+
+def subs_shift_cues(cues: list[dict], offset_seconds: float) -> list[dict]:
+    shifted = []
+    for cue in cues:
+        start = max(0.0, float(cue["start"]) + offset_seconds)
+        end = float(cue["end"]) + offset_seconds
+        if end <= 0.05 or end - start < 0.08:
+            continue
+        shifted.append({"start": round(start, 3), "end": round(end, 3), "text": cue["text"]})
+    return shifted
+
+
+def subs_window_offset(
+    candidate: list[tuple[float, float]], reference: list[tuple[float, float]], window: tuple[float, float],
+    search_limit: float = 120.0, anchor_window: bool = True,
+) -> tuple[float | None, float]:
+    w_start, w_end = window
+    step = 0.25
+    ref_bins = set()
+    for start, end in reference:
+        if end < w_start - search_limit or start > w_end + search_limit:
+            continue
+        lo = max(0, int((start - w_start) / step))
+        hi = min(int((w_end - w_start) / step), int((end - w_start) / step))
+        ref_bins.update(range(lo, hi + 1))
+    if len(ref_bins) < 4:
+        return None, 0.0
+    cand_offsets = []
+    for start, end in candidate:
+        if end < w_start - search_limit or start > w_end + search_limit:
+            continue
+        lo = int((start - w_start) / step)
+        hi = int((end - w_start) / step)
+        cand_offsets.append(range(lo, hi + 1))
+    best_score = 0.0
+    best_shift = 0.0
+    max_bin = int((w_end - w_start) / step)
+    max_shift_bin = int(search_limit / step)
+    for shift_bin in range(-max_shift_bin, max_shift_bin + 1):
+        overlap = 0
+        for bins in cand_offsets:
+            for b in bins:
+                target = b + shift_bin
+                if 0 <= target <= max_bin and target in ref_bins:
+                    overlap += 1
+        if overlap > best_score:
+            best_score = overlap
+            best_shift = shift_bin * step
+    total_cand = sum(len(set(bins)) for bins in cand_offsets)
+    if total_cand == 0:
+        return None, 0.0
+    union = len(ref_bins) + total_cand - overlap
+    score = overlap / union if union else 0.0
+    # Refine within +/-0.5s on 0.05s grid.
+    fine_best = score
+    fine_shift = best_shift
+    fine_bins = []
+    fine_step = 0.05
+    fine_ref = set()
+    for start, end in reference:
+        if end < w_start - search_limit or start > w_end + search_limit:
+            continue
+        lo = int((start - w_start) / fine_step)
+        hi = int((end - w_start) / fine_step)
+        fine_ref.update(range(lo, hi + 1))
+    for start, end in candidate:
+        if end < w_start - search_limit or start > w_end + search_limit:
+            continue
+        lo = int((start - w_start) / fine_step)
+        hi = int((end - w_start) / fine_step)
+        fine_bins.append(set(range(lo, hi + 1)))
+    cand_fine_union = len(set().union(*fine_bins)) if fine_bins else 0
+    base_bin = int(round(best_shift / fine_step))
+    for delta in range(-10, 11):
+        shift = base_bin + delta
+        hits = 0
+        for bins in fine_bins:
+            for b in bins:
+                if b + shift in fine_ref:
+                    hits += 1
+        union_f = len(fine_ref) + cand_fine_union - hits
+        ratio = hits / union_f if union_f else 0.0
+        if ratio > fine_best:
+            fine_best = ratio
+            fine_shift = shift * fine_step
+    return (round(fine_shift, 3) if fine_best > 0 else None), round(fine_best, 4)
+
+
+def subs_window_mode_offset(candidate: list[tuple[float, float]], reference: list[tuple[float, float]], window: tuple[float, float]) -> tuple[float | None, float]:
+    lo, hi = window
+    ref_slice = [(s, e) for s, e in reference if e >= lo and s <= hi]
+    if len(ref_slice) < 2:
+        return None, 0.0
+    # Histogram candidate-start minus reference-start deltas in 0.4s buckets over +/-120s.
+    bins: dict[int, float] = {}
+    for rs, ref_end in ref_slice:
+        for cs, _ce in candidate:
+            delta = cs - rs
+            if abs(delta) > 120.0:
+                continue
+            b = int(round(delta / 0.4))
+            bins[b] = bins.get(b, 0.0) + min(ref_end - rs, 5.0)
+    if not bins:
+        return None, 0.0
+    best_center = None
+    best_score = 0.0
+    for center in bins:
+        score = sum(bins.get(center + off, 0.0) for off in range(-2, 3))
+        if score > best_score:
+            best_score = score
+            best_center = center
+    if best_center is None:
+        return None, 0.0
+    nearby = [(b * 0.4, w) for b, w in bins.items() if abs(b - best_center) <= 2]
+    total_w = sum(w for _d, w in nearby) or 1.0
+    offset = sum(d * w for d, w in nearby) / total_w
+    expected_weight = sum(min(ref_end - rs, 5.0) for rs, ref_end in ref_slice)
+    support = min(1.0, best_score / max(1.0, expected_weight * 0.65))
+    return round(offset, 3), round(support, 4)
+
+
+def subs_fit_line(points: list[tuple[float, float]]) -> tuple[float, float, float]:
+    """Least-squares line y = slope*x + intercept; return (slope, intercept, max_abs_residual)."""
+    if len(points) < 2:
+        return 0.0, 0.0, 0.0
+    mean_x = sum(p[0] for p in points) / len(points)
+    mean_y = sum(p[1] for p in points) / len(points)
+    denom = sum((p[0] - mean_x) ** 2 for p in points)
+    slope = sum((p[0] - mean_x) * (p[1] - mean_y) for p in points) / denom if denom else 0.0
+    intercept = mean_y - slope * mean_x
+    max_residual = max(abs(p[1] - (slope * p[0] + intercept)) for p in points)
+    return slope, intercept, max_residual
+
+
+def subs_rhythm_anchor_offset(candidate: list[tuple[float, float]], reference: list[tuple[float, float]], duration: float) -> float | None:
+    # Use non-constant inter-cue gap pattern from the early portion as a rhythm fingerprint.
+    ref_early = [p for p in reference if p[0] < duration * 0.35][:22]
+    if len(ref_early) < 10:
+        ref_early = reference[:14]
+    if len(ref_early) < 8:
+        return None
+    ref_deltas = [ref_early[i + 1][0] - ref_early[i][0] for i in range(len(ref_early) - 1)]
+    cand_starts = sorted(p[0] for p in candidate)
+    best_score = None
+    best_offset = None
+    # Slide candidate start position across full candidate timeline; normalize rate ratio from window span ratio.
+    ref_span = ref_early[-1][0] - ref_early[0][0]
+    if ref_span <= 0:
+        return None
+    for start_idx in range(0, max(1, len(cand_starts) - 8), max(1, (len(cand_starts) // 90) or 1)):
+        anchor_cs = cand_starts[start_idx]
+        offset = anchor_cs - ref_early[0][0]
+        # Map each ref_early cue time into candidate time via offset, find nearest cue start within window.
+        mapped = []
+        for rs, _re in ref_early:
+            predicted = rs + offset
+            nearest = min(cand_starts, key=lambda cs: abs(cs - predicted))
+            mapped.append(nearest)
+        # Compute normalized correlation of deltas under best linear rate fit.
+        cand_deltas = [mapped[i + 1] - mapped[i] for i in range(len(mapped) - 1)]
+        pairs_rate = [(ref_deltas[i], cand_deltas[i]) for i in range(len(ref_deltas)) if ref_deltas[i] > 0.4]
+        if len(pairs_rate) < 5:
+            continue
+        num = sum(a * b for a, b in pairs_rate)
+        den = sum(a * a for a, _b in pairs_rate)
+        rate = num / den if den else 1.0
+        if not 0.85 <= rate <= 1.15:
+            continue
+        residuals = [abs(rate * a - b) for a, b in pairs_rate]
+        residuals.sort()
+        median_err = residuals[len(residuals) // 2]
+        if best_score is None or median_err < best_score:
+            # Refit offset as median(cs - rate*rs) from these matched positions.
+            refined_offsets = sorted(cs - rate * rs for (rs, _re), cs in zip(ref_early, mapped))
+            refined_offset = refined_offsets[len(refined_offsets) // 2]
+            best_score = median_err
+            best_offset = refined_offset
+    return best_offset
+
+
+def subs_segmented_offsets(candidate: list[tuple[float, float]], reference: list[tuple[float, float]], duration: float, segments: int = 5) -> dict:
+    cand_starts = sorted(p[0] for p in candidate)
+    import bisect
+
+    out = {
+        "issue": None, "appliedOffset": 0.0, "summaryOffsets": {}, "supports": {}, "driftRatio": 0.0,
+    }
+    seed_offset = subs_rhythm_anchor_offset(candidate, reference, duration)
+    if seed_offset is None:
+        out["issue"] = "offset_unreliable"
+        return out
+
+    # Sequential tracking with bounded local search (+-3.5s) and rate-aware step.
+    track: list[tuple[float, float]] = []
+    current_offset = seed_offset
+    step_detected = False
+    misses = 0
+    ref_items = [(idx, s, e) for idx, (s, e) in enumerate(reference) if 8 <= s <= duration - 8]
+    for pos, (ref_idx, rs, _re) in enumerate(ref_items):
+        lo = bisect.bisect_left(cand_starts, rs + current_offset - 3.5)
+        hi = bisect.bisect_right(cand_starts, rs + current_offset + 3.5)
+        if lo < hi:
+            observed = min((cand_starts[k] - rs for k in range(lo, hi)), key=lambda v: abs(v - current_offset))
+            current_offset = current_offset * 0.5 + observed * 0.5
+            track.append((rs, current_offset))
+            misses = 0
+        else:
+            misses += 1
+            if misses >= 4:
+                # Check for a persistent jump to another offset (edition cut difference).
+                nl = bisect.bisect_left(cand_starts, rs + current_offset - 120)
+                nh = bisect.bisect_right(cand_starts, rs + current_offset + 120)
+                cand_deltas = [cand_starts[k] - rs for k in range(nl, nh)]
+                future_rs = [item[1] for item in ref_items[pos:pos + 8]]
+                for new_off in cand_deltas:
+                    if abs(new_off - current_offset) < 4.0:
+                        continue
+                    hits = 0
+                    for frs in future_rs:
+                        fl = bisect.bisect_left(cand_starts, frs + new_off - 1.6)
+                        fh = bisect.bisect_right(cand_starts, frs + new_off + 1.6)
+                        if fl < fh:
+                            hits += 1
+                    if hits >= 4:
+                        step_detected = True
+                        break
+                if step_detected:
+                    break
+    if step_detected:
+        out["issue"] = "version_mismatch"
+        out["correlations"] = {"trackedPoints": float(len(track)), "step": 1.0}
+        out["summaryOffsets"] = {
+            label: round(sorted(off for t, off in track if cond(t))[len([1 for t, _o in track if cond(t)]) // 2], 3)
+            for label, cond in (
+                ("head", lambda t: t < duration / 3),
+                ("middle", lambda t: duration / 3 <= t < 2 * duration / 3),
+                ("tail", lambda t: t >= 2 * duration / 3),
+            ) if any(cond(t) for t, _o in track)
+        }
+        return out
+    if len(track) < max(8, len(ref_items) * 0.45):
+        out["issue"] = "offset_unreliable"
+        return out
+
+    # Robust Theil-Sen slope and MAD on tracked offsets.
+    sample_pts = track[::max(1, len(track) // 90)]
+    slopes = []
+    for i in range(len(sample_pts)):
+        for j in range(i + 1, len(sample_pts)):
+            dt = sample_pts[j][0] - sample_pts[i][0]
+            if dt >= duration * 0.08:
+                slopes.append((sample_pts[j][1] - sample_pts[i][1]) / dt)
+    slope = sorted(slopes)[len(slopes) // 2] if slopes else 0.0
+    residuals = sorted(off - slope * t for t, off in sample_pts)
+    center_res = residuals[len(residuals) // 2]
+    deviations = sorted(abs(off - slope * t - center_res) for t, off in sample_pts)
+    mad = deviations[len(deviations) // 2]
+    mean_t = sum(t for t, _off in sample_pts) / len(sample_pts)
+    offset_at_mean = center_res + slope * mean_t
+    out["summaryOffsets"] = {
+        label: round(sorted(off for t, off in track if cond(t))[len([1 for t, _o in track if cond(t)]) // 2], 3)
+        for label, cond in (
+            ("head", lambda t: t < duration / 3),
+            ("middle", lambda t: duration / 3 <= t < 2 * duration / 3),
+            ("tail", lambda t: t >= 2 * duration / 3),
+        ) if any(cond(t) for t, _o in track)
+    }
+    out["correlations"] = {"trackedPoints": float(len(track))}
+    out["driftRatio"] = round(slope, 6)
+    if abs(slope) < 0.0008 and mad <= 0.75:
+        out["appliedOffset"] = round(-offset_at_mean, 3) or 0.0
+        return out
+    if 0.0008 <= abs(slope) <= 0.08 and mad <= max(0.8, abs(slope) * duration * 0.1):
+        out["issue"] = "linear_drift"
+        return out
+    out["issue"] = "version_mismatch"
+    return out
+
+
+def subs_check_timeline(candidate_cues: list[dict], reference_cues: list[dict] | None, duration: float, settings: dict) -> dict:
+    candidate_intervals = subs_dialogue_intervals(candidate_cues, chinese_only=True)
+    reference_intervals = subs_dialogue_intervals(reference_cues or [], chinese_only=False)
+    result = {
+        "offsetsSeconds": {}, "appliedOffsetSeconds": 0.0, "timelineIssue": None,
+        "referenceBasis": "english_text" if reference_intervals else "duration_only",
+        "correlations": {},
+    }
+    if reference_intervals and duration > 60 and len(reference_intervals) >= 12:
+        probe = subs_segmented_offsets(candidate_intervals, reference_intervals, duration)
+        result["offsetsSeconds"] = probe["summaryOffsets"]
+        result["correlations"] = probe["supports"]
+        result["driftRatio"] = probe.get("driftRatio", 0.0)
+        if probe["issue"]:
+            result["timelineIssue"] = probe["issue"]
+        elif probe["appliedOffset"] and abs(probe["appliedOffset"]) > 0.5:
+            result["appliedOffsetSeconds"] = probe["appliedOffset"]
+        return result
+    return result
+
+
+def subs_quality_report(candidate_cues: list[dict], reference_cues: list[dict] | None, duration: float, settings: dict, is_mt: bool = False) -> dict:
+    cjk_ratio, chinese_lines = subs_cjk_ratio(candidate_cues)
+    candidate_intervals = subs_dialogue_intervals(candidate_cues, chinese_only=True)
+    reference_intervals = subs_dialogue_intervals(reference_cues or [], chinese_only=False)
+    dialogue_seconds = subs_total_duration(candidate_intervals)
+    reference_seconds = subs_total_duration(reference_intervals)
+    coverage_basis = "reference_dialogue"
+    coverage = None
+    if reference_seconds > 0:
+        coverage = subs_interval_intersection(candidate_intervals, reference_intervals) / reference_seconds
+    else:
+        coverage_basis = "self_duration"
+        coverage = min(1.0, dialogue_seconds / max(1.0, duration)) if duration > 0 else 0.0
+    last_end = max((cue["end"] for cue in candidate_cues), default=0.0)
+    first_start = min((cue["start"] for cue in candidate_cues), default=duration)
+    end_delta = abs(duration - last_end) if duration > 0 else 0.0
+    issues: list[str] = []
+    if cjk_ratio < float(settings.get("cjkRatioMin", 0.6)) or chinese_lines < 3:
+        issues.append(f"cjk_ratio_low:{cjk_ratio:.3f}")
+    min_coverage = float(settings.get("coverageMin", 0.8))
+    if not is_mt and coverage < min_coverage:
+        issues.append(f"coverage_low:{coverage:.3f}")
+    elif is_mt and reference_seconds <= 0 and duration > 0 and dialogue_seconds / duration < 0.12:
+        issues.append("mt_dialogue_span_too_short")
+    max_end_delta = float(settings.get("maxEndDeltaSeconds", 90.0))
+    if end_delta > max_end_delta or (duration > 300 and first_start > duration * 0.5):
+        issues.append(f"end_delta_exceeded:{end_delta:.1f}")
+    return {
+        "cjkRatio": round(cjk_ratio, 4),
+        "chineseLineCount": chinese_lines,
+        "coverageRatio": round(coverage, 4) if coverage is not None else 0.0,
+        "coverageBasis": coverage_basis,
+        "endDeltaSeconds": round(end_delta, 2),
+        "passed": not issues,
+        "issues": issues,
+    }
+
+
+def subs_default_ass_header(settings: dict, title: str, play_res: tuple[int, int] | None = None) -> str:
+    width, height = play_res or (1920, 1080)
+    font_name = settings.get("fontName", "PingFang SC")
+    font_size = int(settings.get("fontSize", 52))
+    margin_v = int(settings.get("marginV", 36))
+    return (
+        "[Script Info]\n"
+        f"Title: {title}\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {width}\nPlayResY: {height}\n"
+        "ScaledBorderAndShadow: yes\nWrapStyle: 0\n"
+        "\n[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,40,40,{margin_v},1\n"
+        "\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+
+def subs_render_ass(cues: list[dict], settings: dict, title: str, play_res: tuple[int, int] | None = None) -> str:
+    lines = [subs_default_ass_header(settings, title, play_res)]
+    for cue in cues:
+        text = str(cue["text"]).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\N")
+        lines.append(f"Dialogue: 0,{subs_format_timestamp(cue['start'], '.')},{subs_format_timestamp(cue['end'], '.')},Default,,0,0,0,,{text}\n")
+    return "".join(lines)
+
+
+def subs_render_srt(cues: list[dict]) -> str:
+    chunks = []
+    for index, cue in enumerate(cues, start=1):
+        text = str(cue["text"]).replace("\r\n", "\n").replace("\r", "\n").strip()
+        chunks.append(f"{index}\n{subs_format_timestamp(cue['start'])} --> {subs_format_timestamp(cue['end'])}\n{text}\n")
+    return "\n".join(chunks)
+
+
+def subs_build_bilingual_cues(zh_cues: list[dict], en_cues: list[dict] | None) -> list[dict]:
+    if not en_cues:
+        return [{"start": c["start"], "end": c["end"], "text": subs_strip_ass_tags(str(c["text"])).replace("\n", "\\N")} for c in zh_cues]
+    merged: list[dict] = []
+    used_en: set[int] = set()
+    for zc in zh_cues:
+        zh_text = subs_strip_ass_tags(str(zc["text"])).replace("\n", " ").strip()
+        overlaps = []
+        for idx, ec in enumerate(en_cues):
+            overlap_start = max(zc["start"], ec["start"])
+            overlap_end = min(zc["end"], ec["end"])
+            if overlap_end - overlap_start > 0.05 or (abs(ec["start"] - zc["end"]) <= 0.35):
+                overlaps.append((idx, ec))
+        if overlaps:
+            en_parts = []
+            for idx, ec in overlaps:
+                en_text = subs_strip_ass_tags(str(ec["text"])).replace("\n", " ").strip()
+                if en_text and en_text not in en_parts:
+                    en_parts.append(en_text)
+                used_en.add(idx)
+            en_joined = " ".join(en_parts).strip()
+            start = min([zc["start"]] + [ec["start"] for _idx, ec in overlaps])
+            end = max([zc["end"]] + [ec["end"] for _idx, ec in overlaps])
+            text = f"{zh_text}\\N{en_joined}" if en_joined else zh_text
+            merged.append({"start": start, "end": end, "text": text})
+        else:
+            merged.append({"start": zc["start"], "end": zc["end"], "text": zh_text})
+    merged.sort(key=lambda item: (item["start"], item["end"]))
+    return merged
+
+
+class SubsChallengeError(RuntimeError):
+    pass
+
+
+class SubsCircuitOpenError(RuntimeError):
+    pass
+
+
+def subs_redact_secrets(text: str, secrets: list[str] | None = None) -> str:
+    cleaned = str(text)
+    for secret in secrets or []:
+        if secret and len(secret) >= 4:
+            cleaned = cleaned.replace(secret, "<redacted>")
+    cleaned = re.sub(r"(?i)(api[-_]?key|token|cookie|authorization)([=:\s]+)[^\s,;&]+", r"\1\2<redacted>", cleaned)
+    return cleaned[:600]
+
+
+def subs_provider_headers(provider: dict) -> tuple[dict, list[str]]:
+    headers = {"User-Agent": USER_AGENT}
+    secrets: list[str] = []
+    auth = provider.get("auth") or {}
+    kind = auth.get("type", "none")
+    if kind == "cookie_file":
+        cookie_path = Path(str(auth["cookieFile"])).expanduser()
+        descriptor = open_private_input(cookie_path, f"provider {provider.get('name', '')} Cookie 文件", 10 * 1024 * 1024)
+        with os.fdopen(descriptor, encoding="utf-8", errors="replace") as handle:
+            raw_cookie = handle.read()
+        cookie_pairs = []
+        for line in raw_cookie.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            if len(fields) >= 7:
+                cookie_pairs.append(f"{fields[5]}={fields[6]}")
+            elif "=" in line and "\t" not in line:
+                cookie_pairs.append(line)
+        cookie_header = "; ".join(cookie_pairs)
+        headers["Cookie"] = cookie_header
+        secrets.append(cookie_header)
+        for pair in cookie_pairs:
+            secrets.append(pair.split("=", 1)[1])
+    elif kind in {"api_key_header", "bearer_token", "token_param"}:
+        env_name = str(auth.get("apiKeyEnv") or auth.get("tokenEnv") or "")
+        value = os.environ.get(env_name, "") if env_name else ""
+        if not value:
+            raise RuntimeError(f"缺少环境变量 {env_name or '<unset>'}")
+        secrets.append(value)
+        if kind == "api_key_header":
+            headers[str(auth.get("authHeader") or "Api-Key")] = value
+        elif kind == "bearer_token":
+            headers["Authorization"] = f"Bearer {value}"
+    return headers, secrets
+
+
+def subs_detect_challenge(status_code: int, content_type: str, body: bytes) -> str | None:
+    if status_code in SUBS_CHALLENGE_CODES:
+        return f"http_{status_code}"
+    ctype = (content_type or "").casefold()
+    sample = body[:8192].decode("utf-8", errors="ignore").casefold()
+    looks_html = "text/html" in ctype or "<!doctype html" in sample or "<html" in sample
+    for marker in SUBS_CHALLENGE_MARKERS:
+        if marker.casefold() in sample:
+            return f"challenge_marker:{marker}"
+    if looks_html and ("window.location" in sample or "captcha" in sample or "challenge" in sample):
+        return "js_challenge_page"
+    if looks_html and content_type and "text/html" in ctype and status_code >= 400:
+        return f"html_error_{status_code}"
+    return None
+
+
+_SUBS_RUNTIME_STATE: dict[str, dict] = {}
+
+
+def subs_provider_effective_state(config: dict, name: str) -> dict:
+    disk_state = read_json(subs_provider_state_path(config), {}).get(name, {})
+    runtime_state = _SUBS_RUNTIME_STATE.get(str(subs_provider_state_path(config)), {}).get(name, {})
+    merged = dict(disk_state)
+    merged.update(runtime_state)
+    return merged
+
+
+def subs_update_provider_state(config: dict, name: str, mutate, *, persist: bool = True) -> dict:
+    state_path = subs_provider_state_path(config)
+    runtime_root = _SUBS_RUNTIME_STATE.setdefault(str(state_path), {})
+    if not persist:
+        record = dict(subs_provider_effective_state(config, name))
+        mutate(record)
+        runtime_root[name] = record
+        return record
+    runtime_root.pop(name, None)
+    with json_lock(state_path):
+        state = read_json(state_path, {})
+        record = dict(state.get(name) or {})
+        today = time.strftime("%Y-%m-%d")
+        if record.get("budgetDate") != today:
+            record["budgetDate"] = today
+            record["dailyCount"] = 0
+        mutate(record)
+        state[name] = record
+        atomic_json(state_path, state, private=True)
+        return record
+
+
+def subs_provider_precheck(config: dict, name: str, provider: dict, *, persist: bool = True) -> None:
+    state = subs_provider_effective_state(config, name)
+    now_ts = time.time()
+    if float(state.get("disabledUntilEpoch", 0) or 0) > now_ts:
+        raise SubsCircuitOpenError(f"provider {name} 熔断冷却中（剩余 {int(state['disabledUntilEpoch'] - now_ts)}s）")
+    daily_budget = int(provider.get("dailyBudget", 0) or 0)
+    if daily_budget > 0 and int(state.get("dailyCount", 0)) >= daily_budget:
+        raise SubsCircuitOpenError(f"provider {name} 已达到本日配额 {daily_budget}")
+    rate_limit = float(provider.get("rateLimitSeconds", 2.0) or 0)
+    elapsed = now_ts - float(state.get("lastRequestEpoch", 0) or 0)
+    if rate_limit > 0 and elapsed < rate_limit:
+        time.sleep(min(rate_limit - elapsed, 30.0))
+
+
+def subs_http_request(config: dict, name: str, provider: dict, url: str, *, method: str = "GET", body: bytes | None = None, extra_headers: dict | None = None, expected_json: bool = False, timeout: int = 20, persist: bool = True) -> tuple[bytes, dict, int]:
+    settings = subs_settings(config)
+    allow_private = bool(provider.get("allowPrivate", False)) or os.environ.get("MEDIA_DOWNLOADER_SUBS_ALLOW_PRIVATE") == "1"
+    headers, secrets = subs_provider_headers(provider)
+    headers.update(extra_headers or {})
+    auth = provider.get("auth") or {}
+    final_url = url
+    if auth.get("type") == "token_param":
+        env_name = str(auth.get("apiKeyEnv") or auth.get("tokenEnv") or "")
+        token = os.environ.get(env_name, "")
+        param_name = str(auth.get("tokenParam") or "token")
+        separator = "&" if "?" in final_url else "?"
+        final_url = f"{final_url}{separator}{urllib.parse.urlencode({param_name: token})}"
+    subs_provider_precheck(config, name, provider, persist=persist)
+
+    def mark_request(record: dict) -> None:
+        record["lastRequestEpoch"] = time.time()
+        record["dailyCount"] = int(record.get("dailyCount", 0)) + 1
+
+    subs_update_provider_state(config, name, mark_request, persist=persist)
+    request = urllib.request.Request(final_url, data=body, headers=headers, method=method)
+    retries = int(provider.get("retries", settings.get("retries", 2)))
+    for attempt in range(max(1, retries + 1)):
+        try:
+            with http_open(request, timeout=timeout, allow_private=allow_private) as response:
+                status = int(getattr(response, "status", 200) or 200)
+                content_type = response.headers.get("Content-Type", "")
+                payload = read_response(response, 64 * 1024 * 1024, name)
+                challenge = subs_detect_challenge(status, content_type, payload)
+                if challenge:
+                    raise SubsChallengeError(challenge)
+                if expected_json and "json" not in content_type.casefold():
+                    if subs_detect_challenge(status, "text/html", payload):
+                        raise SubsChallengeError("expected_json_got_html")
+                    raise RuntimeError(f"{name} 返回非 JSON 内容")
+                remaining = response.headers.get("X-RateLimit-Remaining") or response.headers.get("X-Quota-Remaining")
+                if remaining is not None and str(remaining).isdigit() and provider.get("dailyBudget"):
+                    # Prefer explicit server-reported remaining budget by advancing local counter when lower.
+                    daily_budget = int(provider["dailyBudget"])
+                    used_from_header = max(0, daily_budget - int(remaining))
+                    def sync_count(record: dict, used: int = used_from_header) -> None:
+                        record["dailyCount"] = max(int(record.get("dailyCount", 0)), used)
+                    subs_update_provider_state(config, name, sync_count, persist=persist)
+                return payload, dict(response.headers.items()), status
+        except urllib.error.HTTPError as exc:
+            payload = exc.read(65536)
+            challenge = subs_detect_challenge(exc.code, exc.headers.get("Content-Type", "") if exc.headers else "", payload)
+            if challenge:
+                raise SubsChallengeError(challenge) from exc
+            if 500 <= exc.code < 600 and attempt < retries:
+                time.sleep(min(2 ** attempt, 5))
+                continue
+            raise RuntimeError(f"{name} HTTP {exc.code}") from exc
+        except SubsChallengeError:
+            raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+            if attempt < retries:
+                time.sleep(min(2 ** attempt, 5))
+                continue
+            raise RuntimeError(subs_redact_secrets(f"{name} 请求失败: {exc}", secrets)) from exc
+    raise RuntimeError(f"{name} 请求失败")
+
+
+def subs_trip_circuit(config: dict, name: str, provider: dict, reason: str, *, persist: bool = True) -> None:
+    cooldown = int(provider.get("cooldownSeconds", subs_settings(config).get("cooldownSeconds", 3600)))
+
+    def trip(record: dict) -> None:
+        record["circuitReason"] = subs_redact_secrets(reason)[:200]
+        record["disabledUntilEpoch"] = time.time() + max(60, cooldown)
+        record["trippedAt"] = now()
+
+    subs_update_provider_state(config, name, trip, persist=persist)
+
+
+def subs_safe_zip_extract(archive: Path, destination: Path, max_total_bytes: int = 200 * 1024 * 1024, max_files: int = 2000) -> list[Path]:
+    import zipfile
+
+    extracted: list[Path] = []
+    destination_resolved = destination.resolve()
+    total_size = 0
+    with zipfile.ZipFile(archive) as handle:
+        members = handle.infolist()
+        if len(members) > max_files:
+            raise RuntimeError("压缩包文件数超过上限")
+        for member in members:
+            member_path = PurePosixPath(member.filename)
+            mode = (member.external_attr >> 16) & 0xFFFF
+            if member_path.is_absolute() or ".." in member_path.parts or member_path.parts[:1] == ("",):
+                raise RuntimeError(f"压缩包含不安全路径: {member.filename[:80]}")
+            if member.filename.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:[\\/]", member.filename):
+                raise RuntimeError(f"压缩包含绝对路径: {member.filename[:80]}")
+            file_type = stat.S_IFMT(mode)
+            if stat.S_ISLNK(mode) or (file_type not in {0, stat.S_IFREG, stat.S_IFDIR}):
+                raise RuntimeError(f"压缩包含链接或特殊文件: {member.filename[:80]}")
+            total_size += int(member.file_size)
+            if total_size > max_total_bytes:
+                raise RuntimeError("压缩包解压后体积超过上限")
+            target = (destination / Path(*member_path.parts)).resolve()
+            if not contains_path(destination_resolved, target):
+                raise RuntimeError("压缩包路径逃逸")
+            if member.is_dir() or member.filename.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with handle.open(member, "r") as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 256)
+            extracted.append(target)
+    return extracted
+
+
+def subs_safe_external_extract(archive: Path, destination: Path, max_total_bytes: int = 200 * 1024 * 1024, max_files: int = 2000) -> list[Path]:
+    binary = shutil.which("7z") or shutil.which("7zz") or shutil.which("unar") or shutil.which("bsdtar")
+    if not binary:
+        raise RuntimeError("缺少可选解压工具（7z / unar / bsdtar），无法解包 .rar/.7z 字幕包")
+    name = Path(binary).name.casefold()
+    if name.startswith("7z"):
+        command = [binary, "x", "-y", "-snl-", f"-o{destination}", str(archive)]
+    elif name == "unar":
+        command = [binary, "-f", "-o", str(destination), str(archive)]
+    else:
+        command = [binary, "-xf", str(archive), "-C", str(destination)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+    if result.returncode != 0:
+        raise RuntimeError("字幕压缩包解压失败或已加密损坏")
+    extracted: list[Path] = []
+    total_size = 0
+    destination_resolved = destination.resolve()
+    for root, dirs, files in os.walk(destination):
+        for dirname in list(dirs):
+            candidate = Path(root) / dirname
+            if candidate.is_symlink():
+                raise RuntimeError("解压结果包含符号链接，已拒绝")
+        for filename in files:
+            candidate = Path(root) / filename
+            info = candidate.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("解压结果包含不安全文件，已拒绝")
+            if not contains_path(destination_resolved, candidate.resolve()):
+                raise RuntimeError("解压路径逃逸")
+            total_size += info.st_size
+            extracted.append(candidate)
+            if total_size > max_total_bytes or len(extracted) > max_files:
+                raise RuntimeError("解压结果超过安全体积或数量限制")
+    return extracted
+
+
+def subs_extract_payload(raw: bytes, suffix: str, staging: Path) -> list[tuple[str, bytes]]:
+    ext = suffix.casefold().lstrip(".")
+    text_exts = {"srt", "ass", "ssa", "vtt"}
+    if ext in text_exts:
+        return [(f"payload.{ext}", raw)]
+    extract_dir = Path(tempfile.mkdtemp(prefix="subs-unpack-", dir=staging))
+    os.chmod(extract_dir, 0o700)
+    archive_path = extract_dir / f"archive.{ext if ext in {'zip', 'rar', '7z'} else 'zip'}"
+    archive_path.write_bytes(raw)
+    if ext in {"zip", ""} or raw.startswith(b"PK\x03\x04"):
+        files = subs_safe_zip_extract(archive_path, extract_dir)
+    else:
+        files = subs_safe_external_extract(archive_path, extract_dir)
+    results = []
+    for file_path in files:
+        if file_path.suffix.lower().lstrip(".") in text_exts and not file_path.name.startswith("._"):
+            results.append((file_path.name, file_path.read_bytes()))
+    if not results:
+        raise RuntimeError("压缩包内没有可用的字幕文本文件（忽略 .txt/说明文件）")
+    return results
+
+
+def subs_convert_opencc(text: str) -> tuple[str, str | None]:
+    try:
+        import opencc  # type: ignore[import-not-found]
+
+        converter = opencc.OpenCC("tw2sp")
+        return converter.convert(text), None
+    except Exception:
+        pass
+    binary = shutil.which("opencc")
+    if not binary:
+        return text, "opencc_missing"
+    result = subprocess.run([binary, "-c", "tw2sp"], input=text, capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode != 0 or not result.stdout.strip():
+        return text, "opencc_failed"
+    return result.stdout, None
+
+
+def subs_opencc_available() -> bool:
+    try:
+        import opencc  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:
+        return bool(shutil.which("opencc"))
+
+
+def subs_moviehash(path: Path) -> tuple[str, int]:
+    chunk = 65536
+    file_size = path.stat().st_size
+    hash_value = file_size
+    with open(path, "rb") as handle:
+        for offset in (0, max(0, file_size - chunk)):
+            handle.seek(offset)
+            block = handle.read(chunk)
+            padded = block + b"\x00" * max(0, chunk - len(block))
+            for index in range(0, chunk, 8):
+                hash_value = (hash_value + int.from_bytes(padded[index:index + 8], "little")) & 0xFFFFFFFFFFFFFFFF
+    return f"{hash_value:016x}", file_size
+
+
+def subs_release_features(name: str) -> dict:
+    lowered = name.casefold()
+    resolution = next((res for res in ("2160p", "1080p", "720p", "480p") if res in lowered), None)
+    source = next((src for src in ("web-dl", "webdl", "blu-ray", "bluray", "bdrip", "hdtv", "webrip", "dvdrip", "remux") if src in lowered), None)
+    if source in {"webdl", "web-dl"}:
+        source = "web"
+    if source in {"blu-ray", "bluray", "bdrip"}:
+        source = "bluray"
+    editions = set()
+    for phrase, tag in SUBS_VARIANT_TOKENS.items():
+        if phrase in lowered:
+            editions.add(tag)
+    return {"resolution": resolution, "source": source, "editions": editions, "fps": next((fps for fps in ("60fps", "50fps", "30fps", "25fps", "24fps", "23.976", "23p976") if fps in lowered), None)}
+
+
+def subs_release_match_score(video_features: dict, candidate_name: str, moviehash: str | None = None, candidate_hash: str | None = None, candidate_size: int | None = None) -> tuple[int, list[str]]:
+    reasons: list[str] = []
+    if video_features["editions"] and candidate_name:
+        cand_features = subs_release_features(candidate_name)
+        if cand_features["editions"] and cand_features["editions"].isdisjoint(video_features["editions"]):
+            return -1000, ["edition_mismatch"]
+    score = 0
+    cand_features = subs_release_features(candidate_name or "")
+    if moviehash and candidate_hash and moviehash == candidate_hash:
+        score += 500
+        reasons.append("moviehash_match")
+    elif candidate_size is not None:
+        reasons.append(f"candidate_size:{candidate_size}")
+    overlap_editions = video_features["editions"] & cand_features["editions"]
+    if overlap_editions:
+        score += 120
+        reasons.append("edition_match")
+    elif video_features["editions"] and not cand_features["editions"]:
+        score -= 30
+    if video_features["resolution"] and cand_features["resolution"]:
+        if video_features["resolution"] == cand_features["resolution"]:
+            score += 40
+        else:
+            score -= 15
+    if video_features["source"] and cand_features["source"]:
+        if video_features["source"] == cand_features["source"]:
+            score += 40
+        else:
+            score -= 10
+    return score, reasons
+
+
+def subs_release_episode_tokens(name: str) -> set[tuple[int, int]]:
+    tokens = set()
+    for match in re.finditer(r"(?i)S(\d{1,2})E(\d{1,3})(?:E(\d{1,3}))?", name):
+        season, first = int(match.group(1)), int(match.group(2))
+        if match.group(3):
+            last = int(match.group(3))
+            for episode in range(min(first, last), min(max(first, last), first + 30) + 1):
+                tokens.add((season, episode))
+        else:
+            tokens.add((season, first))
+    return tokens
+
+
+def subs_local_candidates(directory: Path, target: dict, *, drop_in: bool = False) -> list[dict]:
+    if not directory.is_dir() or directory.is_symlink():
+        return []
+    results = []
+    video_stem = target["videoPath"].stem
+    release_stem = Path(target["releaseTag"]).stem
+    season, episode = target.get("season"), target.get("episode")
+    files = sorted(directory.rglob("*"))[:4000]
+    archives = []
+    for path in files:
+        if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
+            continue
+        rel_parts = path.relative_to(directory).parts
+        if any(part.startswith(".") for part in rel_parts):
+            continue
+        suffix = path.suffix.lower()
+        if suffix in {".zip", ".rar", ".7z"}:
+            archives.append(path)
+            continue
+        if suffix not in {".srt", ".ass", ".ssa", ".vtt"}:
+            continue
+        stem = path.stem
+        tokens = subs_release_episode_tokens(path.name)
+        matched_episode = True
+        if target["mediaType"] == "tv":
+            if tokens and (season, episode) not in tokens:
+                matched_episode = False
+            elif episode is not None:
+                bare = re.match(r"^(\d{1,3})[.\s_-]", stem)
+                if bare and not tokens and int(bare.group(1)) != episode:
+                    # Allow bare numbers only when the directory already belongs to the matching season.
+                    if not any(f"season {season}" in part.casefold() or f"s{season:02d}" in part.casefold() for part in rel_parts[:-1]):
+                        matched_episode = False
+        stem_match = (
+            stem.startswith(video_stem + ".") or stem == video_stem
+            or stem.startswith(release_stem + ".")
+            or (release_stem and release_stem in stem and len(stem) <= len(release_stem) + 28)
+        )
+        if target["mediaType"] == "tv" and (season, episode) in tokens:
+            stem_match = True
+        if matched_episode and stem_match:
+            results.append({"providerKind": "local", "name": path.name, "kind": "file", "path": path, "releaseName": path.name, "isMt": False})
+    # Whole-season packs: only consider archives that do not clearly belong to another show/season, or when explicitly dropped in.
+    for archive in archives[:80]:
+        rel_text = archive.relative_to(directory).as_posix()
+        season_match = re.search(r"(?i)S(\d{1,2})(?!\d)|Season[ ._-]?(\d{1,2})", archive.stem)
+        archive_season = int(next((g for g in (season_match.groups() if season_match else []) if g), -1))
+        if target["mediaType"] == "tv" and season is not None and 0 <= archive_season != season:
+            continue
+        if not drop_in and len(archives) > 0:
+            # Only unpack bounded number of matching archives; cache by archive digest.
+            pass
+        results.append({
+            "providerKind": "local_archive", "name": rel_text, "kind": "archive", "path": archive,
+            "releaseName": archive.name, "isMt": False, "relText": rel_text,
+        })
+        if len(results) >= 60:
+            break
+    return results
+
+
+def subs_cache_subtitle_files(cache_dir: Path, target: dict) -> list[dict]:
+    if not cache_dir.is_dir():
+        return []
+    results = []
+    season = target.get("season")
+    episode = target.get("episode")
+    for path in sorted(cache_dir.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in {".srt", ".ass", ".ssa", ".vtt"}:
+            continue
+        if season is not None and episode is not None:
+            tokens = subs_release_episode_tokens(path.name)
+            if tokens and (season, episode) not in tokens:
+                continue
+            if not tokens and not re.search(rf"(?i)(?:^|[\s._-])0?{episode}(?:[\s._-]|$)", path.stem):
+                # Allow cached packs already filed under Sxx that store filenames without episode tokens only if exact stem present.
+                if target["videoPath"].stem not in path.name:
+                    continue
+        results.append({"providerKind": "local_cache_file", "name": str(path.relative_to(cache_dir)), "kind": "file", "path": path, "releaseName": path.name, "isMt": False})
+        if len(results) >= 40:
+            break
+    return results
+
+
+def subs_store_pack_in_cache(config: dict, cache_dir: Path, target: dict, staging: Path, files: list[tuple[str, bytes]]) -> list[Path]:
+    show_key = hashlib.sha256(f"{target.get('tmdbId') or target['title']}|S{target.get('season') or 0}".encode()).hexdigest()[:16]
+    season = int(target.get("season") or 0)
+    season_dir = cache_dir / show_key / f"S{season:02d}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached: list[Path] = []
+    with json_lock(season_dir / ".cache"):
+        season_dir.mkdir(parents=True, exist_ok=True)
+        for filename, raw in files:
+            clean_name = sanitize_component(Path(filename).name)
+            # Keep only episode-identifying portion so cache files match by SxxEyy.
+            tokens = subs_release_episode_tokens(filename)
+            target_tokens = {(int(target["season"]), int(ep)) for ep in range(1, 200) if (int(target["season"]), int(ep)) in tokens}
+            if target.get("mediaType") == "tv" and tokens and not target_tokens:
+                continue
+            target_path = season_dir / clean_name
+            if target_path.exists() and file_digest(target_path) == hashlib.sha256(raw).hexdigest():
+                cached.append(target_path)
+                continue
+            temp = unique_partial_path(target_path)
+            temp.write_bytes(raw)
+            os.chmod(temp, 0o600)
+            if target_path.exists():
+                target_path.unlink()
+            os.replace(temp, target_path)
+            cached.append(target_path)
+    return cached
+
+
+def subs_search_opensubtitles(config: dict, provider_name: str, provider: dict, target: dict, staging: Path, *, persist: bool = True) -> list[dict]:
+    base_url = str(provider.get("baseUrl") or "").rstrip("/")
+    if not base_url:
+        raise RuntimeError("opensubtitles provider 缺少 baseUrl")
+    headers, _secrets = subs_provider_headers(provider)
+    query_params: dict[str, str] = {"languages": str(provider.get("languages", "zh-CN,zh-TW,zh"))}
+    language_ids = [part.strip() for part in query_params["languages"].split(",") if part.strip()]
+    query_params["languages"] = ",".join(language_ids)
+    moviehash = target.get("moviehash")
+    file_size = target.get("videoSize")
+    if provider.get("preferHash", True) and moviehash and file_size:
+        query_params["moviehash"] = moviehash
+        query_params["moviehash_match"] = "true"
+    if target.get("imdbId"):
+        query_params["imdb_id"] = str(target["imdbId"]).lstrip("tt")
+    elif target.get("tmdbId"):
+        query_params["tmdb_id"] = str(target["tmdbId"])
+    else:
+        query_params["query"] = target["title"]
+    if target["mediaType"] == "tv":
+        query_params["type"] = "episode"
+        if target.get("season") is not None:
+            query_params["season_number"] = str(target["season"])
+        if target.get("episode") is not None:
+            query_params["episode_number"] = str(target["episode"])
+    else:
+        query_params["type"] = "movie"
+    url = f"{base_url}/subtitles?{urllib.parse.urlencode(query_params)}"
+    raw, response_headers, _status = subs_http_request(config, provider_name, provider, url, extra_headers={k: v for k, v in headers.items() if k in {"Api-Key", "Authorization"}}, expected_json=True, persist=persist)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("OpenSubtitles 搜索响应 JSON 无效") from exc
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
+    results = []
+    for item in data[:30]:
+        attrs = item.get("attributes") if isinstance(item, dict) else None
+        if not isinstance(attrs, dict):
+            continue
+        files = attrs.get("files") or []
+        file_id = next((entry.get("file_id") for entry in files if isinstance(entry, dict) and entry.get("file_id")), None)
+        if not file_id:
+            continue
+        release_name = str(attrs.get("release") or attrs.get("files", [{}])[0].get("file_name") or "")
+        language = str(attrs.get("language", "zh"))
+        hearing_impaired = bool(attrs.get("hearing_impaired", False))
+        results.append({
+            "providerKind": "opensubtitles", "name": release_name or f"os-{file_id}", "releaseName": release_name,
+            "kind": "opensubtitles", "fileId": int(file_id), "language": language, "isMt": False,
+            "hearingImpaired": hearing_impaired,
+        })
+    return results
+
+
+def subs_download_opensubtitles(config: dict, provider_name: str, provider: dict, candidate: dict, staging: Path, *, persist: bool = True) -> tuple[str, bytes, str]:
+    base_url = str(provider.get("baseUrl") or "").rstrip("/")
+    body = json.dumps({"file_id": candidate["fileId"]}).encode("utf-8")
+    payload, _headers, _status = subs_http_request(
+        config, provider_name, provider, f"{base_url}/download", method="POST", body=body,
+        extra_headers={"Content-Type": "application/json"}, expected_json=True, persist=persist,
+    )
+    try:
+        data = json.loads(payload.decode("utf-8"))
+        link = data.get("link")
+        file_name = str(data.get("file_name") or candidate.get("releaseName") or "subtitle.srt")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("OpenSubtitles 下载响应无效") from exc
+    if not link or not isinstance(link, str):
+        raise RuntimeError("OpenSubtitles 未返回下载链接")
+    raw, _headers, _status = subs_http_request(config, provider_name, provider, link, persist=persist)
+    ext = Path(file_name).suffix.lower().lstrip(".") or "srt"
+    return Path(file_name).name, raw, ext
+
+
+def subs_search_generic_api(config: dict, provider_name: str, provider: dict, target: dict, staging: Path, *, persist: bool = True) -> list[dict]:
+    base_url = str(provider.get("baseUrl") or "").rstrip("/")
+    template = provider.get("searchUrlTemplate")
+    params: dict[str, str] = {"q": target["title"], "query": target["title"]}
+    if target.get("season") is not None:
+        params["season"] = str(target["season"])
+    if target.get("episode") is not None:
+        params["episode"] = str(target["episode"])
+    if target.get("tmdbId"):
+        params["tmdbId"] = str(target["tmdbId"])
+    url = str(template).replace("{query}", urllib.parse.quote_plus(target["title"])) if template else f"{base_url}/search"
+    if not template:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+    raw, _headers, _status = subs_http_request(config, provider_name, provider, url, expected_json=True, persist=persist)
+    data = json.loads(raw.decode("utf-8"))
+    items = data.get("results") or data.get("data") or [] if isinstance(data, dict) else []
+    if not isinstance(items, list):
+        return []
+    results = []
+    for item in items[:30]:
+        if not isinstance(item, dict):
+            continue
+        download_url = item.get("downloadUrl") or item.get("url") or item.get("download_url")
+        title = str(item.get("title") or item.get("name") or "")
+        if download_url and isinstance(download_url, str):
+            results.append({
+                "providerKind": "api", "name": title or provider_name, "releaseName": title,
+                "kind": "download_url", "downloadUrl": download_url,
+                "isMt": bool(provider.get("type") == "web_mt" or item.get("machineTranslated") or item.get("machine_translated")),
+            })
+    return results
+
+
+def subs_search_assrt(config: dict, provider_name: str, provider: dict, target: dict, staging: Path, *, persist: bool = True) -> list[dict]:
+    base_url = str(provider.get("baseUrl") or "").rstrip("/")
+    params: dict[str, str] = {"q": target["title"], "count": "20", "pos": "0", "is_file": "1"}
+    if target["mediaType"] == "tv" and target.get("season") is not None and target.get("episode") is not None:
+        params["q"] = f"{target['title']} S{int(target['season']):02d}E{int(target['episode']):02d}"
+    search_url = f"{base_url}/sub/search?{urllib.parse.urlencode(params)}"
+    raw, _headers, _status = subs_http_request(config, provider_name, provider, search_url, expected_json=True, persist=persist)
+    data = json.loads(raw.decode("utf-8"))
+    subs = (data.get("sub") or {}).get("subs") if isinstance(data, dict) else None
+    if not isinstance(subs, list):
+        return []
+    results = []
+    for item in subs[:20]:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        results.append({
+            "providerKind": "assrt", "kind": "assrt_detail", "id": item["id"],
+            "name": str(item.get("native_name") or item.get("title") or item.get("release") or item["id"]),
+            "releaseName": str(item.get("release") or item.get("native_name") or ""),
+            "isMt": bool(item.get("mt")) or False,
+        })
+    return results
+
+
+def subs_download_assrt(config: dict, provider_name: str, provider: dict, candidate: dict, staging: Path, *, persist: bool = True) -> list[tuple[str, bytes, str, str | None]]:
+    base_url = str(provider.get("baseUrl") or "").rstrip("/")
+    detail_url = f"{base_url}/sub/detail?id={int(candidate['id'])}"
+    raw, _headers, _status = subs_http_request(config, provider_name, provider, detail_url, expected_json=True, persist=persist)
+    data = json.loads(raw.decode("utf-8"))
+    entries = (data.get("sub") or {}).get("subs") if isinstance(data, dict) else None
+    file_entries = []
+    if isinstance(entries, list) and entries:
+        first = entries[0]
+        if isinstance(first, dict) and isinstance(first.get("filelist"), list):
+            file_entries = first["filelist"]
+    files = []
+    for f_entry in file_entries[:12]:
+        if not isinstance(f_entry, dict) or not f_entry.get("url"):
+            continue
+        f_url = str(f_entry["url"])
+        fname = str(f_entry.get("f") or f_entry.get("title") or f"sub-{candidate['id']}.srt")
+        if f_url.startswith("/"):
+            parsed_base = urllib.parse.urlsplit(str(provider.get("baseUrl") or ""))
+            # Allow download host override via provider downloadBaseUrl (handles mirrored download domains).
+            dl_base = str(provider.get("downloadBaseUrl") or f"{parsed_base.scheme}://{parsed_base.netloc}").rstrip("/")
+            f_url = f"{dl_base}{f_url}"
+        f_raw, _fh, _fs = subs_http_request(config, provider_name, provider, f_url, persist=persist)
+        suffix = Path(fname).suffix.lower().lstrip(".")
+        if suffix not in {"srt", "ass", "ssa", "vtt", "zip", "rar", "7z"}:
+            suffix = "zip" if f_raw.startswith(b"PK\x03\x04") else "rar" if f_raw.startswith(b"Rar!") else "srt"
+        extracted = subs_extract_payload(f_raw, suffix, staging)
+        for ex_name, blob in extracted:
+            files.append((ex_name, blob, Path(ex_name).suffix.lower().lstrip(".") or "srt", None))
+    return files
+
+
+def subs_fetch_candidate_material(config: dict, provider_name: str, provider: dict, candidate: dict, staging: Path, target: dict, *, persist: bool = True) -> list[tuple[str, bytes, str, str | None]]:
+    """Return list of (member_name, raw_bytes, source_extension, is_mt_override)."""
+    kind = candidate["kind"]
+    if kind == "file":
+        return [(candidate["path"].name, candidate["path"].read_bytes(), candidate["path"].suffix.lower().lstrip("."), False)]
+    if kind == "archive":
+        raw = candidate["path"].read_bytes()
+        extracted = subs_extract_payload(raw, candidate["path"].suffix.lower().lstrip("."), staging)
+        # Cache extracted season packs outside staging so later episodes can reuse without re-downloading.
+        try:
+            subs_store_pack_in_cache(config, subs_cache_dir(config, subs_settings(config)), target, staging, extracted)
+        except (OSError, RuntimeError):
+            pass
+        out = []
+        for filename, blob in extracted:
+            out.append((filename, blob, Path(filename).suffix.lower().lstrip(".") or "srt", False))
+        return out
+    if kind == "opensubtitles":
+        filename, raw, ext = subs_download_opensubtitles(config, provider_name, provider, candidate, staging, persist=persist)
+        return [(filename, raw, ext, False)]
+    if kind == "assrt_detail":
+        return subs_download_assrt(config, provider_name, provider, candidate, staging, persist=persist)
+    if kind == "download_url":
+        raw, headers, _status = subs_http_request(config, provider_name, provider, candidate["downloadUrl"], persist=persist)
+        ctype = str(headers.get("Content-Type", "")).casefold()
+        ext_match = re.search(r'filename\*?=(?:UTF-8\'\'|")?([^";]+)', str(headers.get("Content-Disposition", "")), re.I)
+        filename = ext_match.group(1).strip() if ext_match else Path(urllib.parse.urlsplit(candidate["downloadUrl"]).path).name or f"{provider_name}.zip"
+        suffix = Path(filename).suffix.lower().lstrip(".")
+        if suffix not in {"srt", "ass", "ssa", "vtt", "zip", "rar", "7z"}:
+            if "zip" in ctype or raw.startswith(b"PK\x03\x04"):
+                suffix = "zip"
+            elif "rar" in ctype or raw.startswith(b"Rar!"):
+                suffix = "rar"
+            elif "7z" in ctype or raw.startswith(b"7z\xbc\xaf"):
+                suffix = "7z"
+            else:
+                suffix = "srt" if "\n" in raw[:4096].decode("utf-8", errors="ignore") and "-->" in raw[:8192].decode("utf-8", errors="ignore") else "ass"
+        is_mt = bool(candidate.get("isMt"))
+        extracted = subs_extract_payload(raw, suffix, staging)
+        return [(fn, blob, Path(fn).suffix.lower().lstrip(".") or "srt", "true" if is_mt else None) for fn, blob in extracted]
+    return []
+
+
+def subs_language_tag(settings: dict, *, secondary: bool = False, is_tw: bool = False) -> str:
+    if secondary:
+        return str(settings.get("secondaryLanguageTag") or "zh-Hans")
+    style = str(settings.get("languageTagStyle") or "zh")
+    profile = str(settings.get("playerProfile") or "plex")
+    if is_tw and style == "zh":
+        return "zh-TW"
+    if profile in {"infuse", "plex"} and style == "chi":
+        # Both Plex and Infuse accept ISO 639-2 in subtitle tags; zh is also widely accepted.
+        return "zh" if profile == "plex" else "zh"
+    return style
+
+
+def subs_existing_decision(config: dict, video_path: Path, inventory: dict, settings: dict, work_dir: Path, *, output_video: Path | None = None) -> dict:
+    classified = subs_classify_inventory(inventory)
+    info = ffprobe(video_path) if video_path.is_file() else {"duration": 0.0}
+    duration = float(info.get("duration") or 0.0)
+    reference_cues: list[dict] = []
+    for ref in classified["englishRefs"][:2]:
+        if ref["source"] == "sidecar":
+            reference_cues = subs_sidecar_cues(ref["sidecar"])
+        else:
+            reference_cues = subs_extract_embedded_cues(video_path, ref["track"], work_dir)
+        if len(reference_cues) >= 5:
+            break
+        reference_cues = []
+
+    def evaluate_existing(entry: dict) -> tuple[bool, dict | None]:
+        if entry["source"] == "sidecar":
+            cues = subs_sidecar_cues(entry["sidecar"])
+        else:
+            cues = subs_extract_embedded_cues(video_path, entry["track"], work_dir)
+        cues, _removed = subs_filter_ad_cues(cues)
+        report = subs_quality_report(cues, reference_cues, duration, settings, is_mt=False)
+        return report["passed"], {"report": report, "cues": cues}
+
+    complete_simplified = []
+    for entry in classified["simplified"]:
+        ok, detail = evaluate_existing(entry)
+        if ok:
+            complete_simplified.append((entry, detail))
+    complete_tw = []
+    for entry in classified["traditional"]:
+        ok, detail = evaluate_existing(entry)
+        if ok:
+            complete_tw.append((entry, detail))
+    duration = duration or float(inventory.get("durationSeconds") or 0.0)
+    # Also check existing simplified ASS sidecars that match the primary output tag (for MT upgrade and idempotency).
+    target_video = output_video or video_path
+    primary_tag = subs_language_tag(settings)
+    primary_sidecar = target_video.with_name(f"{target_video.stem}.{primary_tag}.ass")
+    secondary_tag = str(settings.get("secondaryLanguageTag") or "zh-Hans")
+    secondary_sidecar = target_video.with_name(f"{target_video.stem}.{secondary_tag}.srt")
+    return {
+        "classified": classified, "duration": duration, "referenceCues": reference_cues,
+        "completeSimplified": complete_simplified, "completeTw": complete_tw,
+        "primarySidecar": primary_sidecar, "secondarySidecar": secondary_sidecar,
+    }
+
+
+def subs_needs_download(decision: dict, settings: dict, allow_upgrade: bool, target_sidecar_exists: bool) -> bool:
+    if allow_upgrade and settings.get("allowUpgradeFromMt", False):
+        return True
+    if target_sidecar_exists and settings.get("noClobber", True):
+        return False
+    if decision["completeSimplified"]:
+        return False
+    if decision["completeTw"] and settings.get("acceptZhTw", True) and subs_opencc_available():
+        return False
+    return True
+
+
+def subs_manifest_read(config: dict) -> dict:
+    return read_json(subs_manifest_path(config), {})
+
+
+def subs_manifest_upsert(config: dict, video_path: Path, record: dict) -> None:
+    path = subs_manifest_path(config)
+    key = str(video_path.resolve())
+    with json_lock(path):
+        data = read_json(path, {})
+        record["updatedAt"] = now()
+        data[key] = record
+        atomic_json(path, data, private=True)
+
+
+def subs_manual_upsert(config: dict, video_path: Path, entry: dict | None) -> None:
+    path = subs_manual_path(config)
+    key = str(video_path.resolve())
+    with json_lock(path):
+        data = read_json(path, {})
+        if entry is None:
+            data.pop(key, None)
+        else:
+            entry["updatedAt"] = now()
+            data[key] = entry
+        atomic_json(path, data, private=True)
+
+
+def subs_hard_sub_check(config: dict, video_path: Path, duration: float, settings: dict, staging: Path, should_try: bool) -> dict:
+    mode = str(settings.get("ocrMode", "auto"))
+    if mode == "off" or not should_try:
+        return {"hardSubCheck": "skipped", "hardSubDetected": False}
+    binary = shutil.which("tesseract")
+    if not binary:
+        return {
+            "hardSubCheck": "ocr_unavailable",
+            "hardSubDetected": False,
+            "assumeHardSub": bool(settings.get("assumeHardSubWhenOcrUnavailable", False)),
+        }
+    sample_dir = Path(tempfile.mkdtemp(prefix="subs-ocr-", dir=staging))
+    frame_count = int(settings.get("ocrFrames", 12))
+    frame_count = max(10, min(15, frame_count))
+    hits = 0
+    for index in range(frame_count):
+        # Sample between 10% and 88% of duration (bottom 20% region).
+        timestamp = max(1.0, duration * (0.10 + 0.78 * index / max(1, frame_count - 1)))
+        image_path = sample_dir / f"frame-{index:02d}.png"
+        cmd = [
+            ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{timestamp:.3f}",
+            "-i", str(video_path), "-frames:v", "1", "-vf", "crop=iw:ih*0.2:0:ih*0.8", "-y", str(image_path),
+        ]
+        result = subprocess.run(cmd, capture_output=True, timeout=30, check=False)
+        if result.returncode != 0 or not image_path.is_file():
+            continue
+        ocr = subprocess.run([binary, str(image_path), "stdout", "-l", "chi_sim+eng", "--psm", "6"], capture_output=True, text=True, timeout=30, check=False)
+        if ocr.returncode == 0 and SUBS_CJK_RE.search(ocr.stdout or ""):
+            hits += 1
+    shutil.rmtree(sample_dir, ignore_errors=True)
+    detected = hits >= max(3, frame_count // 3)
+    return {"hardSubCheck": "ok", "hardSubDetected": detected, "hardSubHits": hits}
+
+
+def subs_prepare_cue_set(
+    filename: str, raw: bytes, extension: str, is_mt: bool, provider_name: str,
+    target: dict, decision: dict, settings: dict, staging: Path, *, offset_override: float | None = None,
+) -> dict:
+    try:
+        decoded, encoding = subs_decode_bytes(raw)
+    except RuntimeError as exc:
+        return {"ok": False, "reason": str(exc), "name": filename}
+    info, cues = subs_parse_text(decoded, "." + extension.lower().lstrip("."))
+    if len(cues) < 3:
+        return {"ok": False, "reason": "too_few_cues", "name": filename}
+    variant = subs_detect_zh_variant(filename + "\n" + str(info.get("title", "")))
+    if variant is None and cues:
+        sample = " ".join(str(c["text"]) for c in cues[:40])
+        hk_hits = sum(1 for token in ("唔", "係", "嘅", "咗", "喺", "啲", "咁") if token in sample)
+        if hk_hits >= 4:
+            variant = "zh-HK"
+    if variant == "zh-HK" and not target.get("acceptVariant"):
+        return {"ok": False, "reason": "variant_zh_hk_not_simplified", "name": filename}
+    cues, ad_removed = subs_filter_ad_cues(cues)
+    quality = subs_quality_report(cues, decision["referenceCues"], decision["duration"], settings, is_mt=is_mt)
+    if not quality["passed"]:
+        return {"ok": False, "reason": "quality_gate:" + ",".join(quality["issues"]), "name": filename, "quality": quality}
+    timeline = subs_check_timeline(cues, decision["referenceCues"], decision["duration"], settings)
+    if timeline["timelineIssue"]:
+        return {"ok": False, "reason": f"timeline:{timeline['timelineIssue']}", "name": filename, "timeline": timeline}
+    applied_offset = offset_override if offset_override is not None else timeline["appliedOffsetSeconds"]
+    if applied_offset:
+        cues = subs_shift_cues(cues, applied_offset)
+    converted_from = None
+    conversion_warning = None
+    chinese_lines = subs_chinese_visual_lines(cues)
+    # Detect traditional-only content conservatively if no variant token.
+    if variant is None and chinese_lines:
+        joined = "".join(chinese_lines[:60])
+        tw_chars = len(re.findall(r"[們這來說話時選擇關於會對學國語體開發現點還過進樣種動電麼麼麼]", joined))
+        simplified_hits = len(re.findall(r"[们这来说话时选择关于会对学国语体开发现点还过进样种动电么]", joined))
+        if tw_chars >= 6 and tw_chars > simplified_hits * 2:
+            variant = "zh-TW"
+    is_tw = variant == "zh-TW"
+    if is_tw:
+        if settings.get("acceptZhTw", True) and subs_opencc_available():
+            new_cues = []
+            for cue in cues:
+                converted, warning = subs_convert_opencc(str(cue["text"]))
+                if warning:
+                    conversion_warning = warning
+                new_cues.append({**cue, "text": converted})
+            cues = new_cues
+            converted_from = "zh-TW"
+            is_tw = False
+        else:
+            # Never silently keep traditional script under a Simplified label.
+            return {"ok": False, "reason": "opencc_missing_for_zh_tw", "name": filename, "conversionWarning": "opencc_missing"}
+    final_quality = subs_quality_report(cues, decision["referenceCues"], decision["duration"], settings, is_mt=is_mt)
+    if not final_quality["passed"]:
+        return {"ok": False, "reason": "quality_gate_after_adjust:" + ",".join(final_quality["issues"]), "name": filename}
+    member_key = str(Path(filename).name)
+    # Bonus when member matches exact episode number or release tag.
+    score_bonus = 0
+    episode_tokens = subs_release_episode_tokens(member_key)
+    if target["mediaType"] == "tv" and (int(target["season"]), int(target["episode"])) in episode_tokens:
+        score_bonus += 200
+    if target["videoPath"].stem in member_key or Path(target["releaseTag"]).stem in member_key:
+        score_bonus += 80
+    rel_score, rel_reasons = subs_release_match_score(target["features"], target["releaseTag"])
+    return {
+        "ok": True,
+        "name": member_key,
+        "cues": cues,
+        "referenceCues": decision["referenceCues"],
+        "isMt": is_mt,
+        "machineTranslated": is_mt,
+        "provider": provider_name,
+        "encoding": encoding,
+        "filteredAdCues": ad_removed,
+        "quality": final_quality,
+        "timeline": timeline,
+        "appliedOffsetSeconds": applied_offset,
+        "convertedFrom": converted_from,
+        "conversionWarning": conversion_warning,
+        "variant": variant if is_tw else None,
+        "releaseScore": rel_score + score_bonus + (100 if not is_mt else 0),
+        "matchReasons": rel_reasons,
+    }
+
+
+def subs_select_provider_order(config: dict, media_type: str, providers_filter: list[str] | None, exclude: set[str], allow_mt: bool) -> list[tuple[str, dict]]:
+    settings = subs_settings(config)
+    providers = settings.get("providers") or {}
+    ordered = []
+    for name, provider in providers.items():
+        if not isinstance(provider, dict) or not provider.get("enabled", False):
+            continue
+        if media_type not in (provider.get("media") or ["movie", "tv"]):
+            continue
+        if providers_filter and name not in providers_filter:
+            continue
+        if name in exclude:
+            continue
+        ptype = provider.get("type")
+        auth_cfg = provider.get("auth") or {}
+        if auth_cfg.get("type") == "cookie_file" and not str(auth_cfg.get("cookieFile") or "").strip():
+            continue
+        is_mt_provider = ptype == "web_mt" or name == "subtitlecat"
+        if is_mt_provider and not allow_mt:
+            continue
+        ordered.append((int(provider.get("priority", 100)), str(name), provider))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    return [(name, provider) for _prio, name, provider in ordered]
+
+
+def subs_collect_candidates(
+    config: dict, target: dict, staging: Path, *, providers_filter: list[str] | None, exclude: set[str],
+    allow_mt: bool, offline: bool, max_candidates: int = 12, persist: bool = True,
+) -> tuple[list[dict], list[dict]]:
+    decision: dict = target["decision"]
+    settings = subs_settings(config)
+    attempts: list[dict] = []
+    accepted: list[dict] = []
+    provider_order = subs_select_provider_order(config, target["mediaType"], providers_filter, exclude, allow_mt)
+    cache_dir = subs_cache_dir(config, settings)
+    drop_dir = subs_drop_in_dir(config, settings)
+
+    # Tier 0: local cache and dropInDir manual drops are always checked first and cost zero network quota.
+    local_sources = [
+        ("local_cache", {"type": "local_cache", "priority": -10}, subs_cache_subtitle_files(cache_dir, target)),
+        ("drop_in", {"type": "local_dir", "priority": -9}, subs_local_candidates(drop_dir, target, drop_in=True)),
+    ]
+    for label, pseudo_provider, raw_candidates in local_sources:
+        if label in exclude or (providers_filter and label not in providers_filter):
+            continue
+        for item in raw_candidates:
+            try:
+                blobs = subs_fetch_candidate_material(config, label, pseudo_provider, item, staging, target)
+            except (OSError, RuntimeError) as exc:
+                attempts.append({"provider": label, "source": item["name"], "status": "error", "reason": str(exc)[:160]})
+                continue
+            for filename, blob, ext, mt_flag in blobs:
+                prepared = subs_prepare_cue_set(filename, blob, ext, bool(mt_flag), label, target, decision, settings, staging)
+                if prepared["ok"]:
+                    prepared["isLocal"] = True
+                    accepted.append(prepared)
+                    attempts.append({"provider": label, "source": filename, "status": "candidate_ok", "isMt": bool(mt_flag)})
+                else:
+                    attempts.append({"provider": label, "source": filename, "status": "rejected", "reason": prepared["reason"]})
+
+    # If local sources already produced a non-MT hit, we can skip network for non-strict runs when local_only_preferred.
+    non_mt_local = [item for item in accepted if not item["isMt"]]
+    if non_mt_local and settings.get("preferLocalOverRemote", True):
+        return accepted, attempts
+
+    for provider_name, provider in provider_order:
+        ptype = provider["type"]
+        if ptype in {"local_dir", "local_cache"}:
+            local_dir = resolve_path(provider.get("path") or provider.get("localDir") or ".") if provider.get("path") or provider.get("localDir") else (drop_dir if ptype == "local_dir" else cache_dir)
+            raw_candidates = subs_local_candidates(local_dir, target) if ptype == "local_dir" else subs_cache_subtitle_files(local_dir, target)
+        else:
+            if offline:
+                attempts.append({"provider": provider_name, "status": "skipped", "reason": "offline"})
+                continue
+            state = subs_provider_effective_state(config, provider_name)
+            if float(state.get("disabledUntilEpoch", 0) or 0) > time.time():
+                attempts.append({"provider": provider_name, "status": "skipped", "reason": "circuit_open"})
+                continue
+            try:
+                if provider.get("apiFlavor") == "assrt":
+                    raw_candidates = subs_search_assrt(config, provider_name, provider, target, staging, persist=persist)
+                elif "searchUrlTemplate" in provider or ptype == "web_mt":
+                    raw_candidates = subs_search_generic_api(config, provider_name, provider, target, staging, persist=persist)
+                elif provider.get("apiFlavor") == "opensubtitles" or str(provider.get("providerKind", "")).casefold() == "opensubtitles":
+                    raw_candidates = subs_search_opensubtitles(config, provider_name, provider, target, staging, persist=persist)
+                else:
+                    raw_candidates = subs_search_generic_api(config, provider_name, provider, target, staging, persist=persist)
+            except SubsChallengeError as exc:
+                subs_trip_circuit(config, provider_name, provider, str(exc), persist=persist)
+                attempts.append({"provider": provider_name, "status": "circuit_break", "reason": subs_redact_secrets(str(exc))})
+                continue
+            except SubsCircuitOpenError as exc:
+                attempts.append({"provider": provider_name, "status": "skipped", "reason": subs_redact_secrets(str(exc))})
+                continue
+            except (RuntimeError, ValueError, OSError, json.JSONDecodeError) as exc:
+                attempts.append({"provider": provider_name, "status": "error", "reason": subs_redact_secrets(str(exc))[:200]})
+                continue
+
+        # Sort local archives by match score; fetch at most max_candidates per provider to bound cost.
+        raw_candidates.sort(key=lambda item: -subs_release_match_score(target["features"], item.get("releaseName", ""))[0])
+        provider_found = 0
+        challenge_hit = False
+        for item in raw_candidates[:max_candidates]:
+            try:
+                blobs = subs_fetch_candidate_material(config, provider_name, provider, item, staging, target, persist=persist)
+            except SubsChallengeError as exc:
+                subs_trip_circuit(config, provider_name, provider, str(exc), persist=persist)
+                attempts.append({"provider": provider_name, "source": item["name"], "status": "circuit_break", "reason": subs_redact_secrets(str(exc))})
+                challenge_hit = True
+                break
+            except SubsCircuitOpenError as exc:
+                attempts.append({"provider": provider_name, "source": item["name"], "status": "skipped", "reason": subs_redact_secrets(str(exc))})
+                break
+            except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+                attempts.append({"provider": provider_name, "source": item["name"], "status": "error", "reason": str(exc)[:160]})
+                continue
+            for filename, blob, ext, mt_flag in blobs:
+                is_mt = bool(item.get("isMt")) or mt_flag == "true"
+                if is_mt and not allow_mt:
+                    attempts.append({"provider": provider_name, "source": filename, "status": "skipped", "reason": "mt_disabled"})
+                    continue
+                prepared = subs_prepare_cue_set(filename, blob, ext, is_mt, provider_name, target, decision, settings, staging)
+                if prepared["ok"]:
+                    accepted.append(prepared)
+                    provider_found += 1
+                    attempts.append({"provider": provider_name, "source": filename, "status": "candidate_ok", "isMt": is_mt})
+                else:
+                    attempts.append({"provider": provider_name, "source": filename, "status": "rejected", "reason": prepared["reason"]})
+            if len(accepted) >= max_candidates * 2:
+                break
+        if challenge_hit:
+            continue
+    accepted.sort(key=lambda item: (-(item["releaseScore"] - (500 if item["isMt"] else 0)), item["provider"]))
+    return accepted, attempts
+
+
+def subs_render_formats(best: dict, settings: dict) -> list[tuple[str, str, str]]:
+    """Return list of (format_kind, language_tag, text)."""
+    formats = list(settings.get("outputFormats") or ["bilingual_ass"])
+    rendered: list[tuple[str, str, str]] = []
+    primary_tag = subs_language_tag(settings, is_tw=bool(best.get("variant") == "zh-TW"))
+    title = f"{best['name']} [MT]" if best["isMt"] else best["name"]
+    play_res = (int(settings.get("playResX", 1920)), int(settings.get("playResY", 1080)))
+    for fmt in formats:
+        if fmt == "bilingual_ass":
+            cues = subs_build_bilingual_cues(best["cues"], best.get("referenceCues"))
+            text = subs_render_ass(cues, settings, title, play_res)
+            rendered.append(("ass", primary_tag, text))
+        elif fmt == "zh_srt":
+            zh_only = []
+            for cue in best["cues"]:
+                lines = [subs_strip_ass_tags(line) for line in str(cue["text"]).replace("\\N", "\n").splitlines() if subs_is_cjk_visual_line(line)]
+                if lines:
+                    zh_only.append({"start": cue["start"], "end": cue["end"], "text": "\n".join(lines)})
+            secondary_tag = subs_language_tag(settings, secondary=True) if "bilingual_ass" in formats else primary_tag
+            rendered.append(("srt", secondary_tag, subs_render_srt(zh_only)))
+    # De-duplicate target language tags to avoid two files sharing the exact same filename.
+    seen_targets = set()
+    unique_rendered = []
+    for ext, tag, text in rendered:
+        if tag in seen_targets:
+            continue
+        seen_targets.add(tag)
+        unique_rendered.append((ext, tag, text))
+    return unique_rendered
+
+
+def subs_install_outputs(
+    config: dict, video_path: Path, target_video: Path, best: dict, settings: dict,
+    *, dry_run: bool = False,
+) -> tuple[list[Path], str, dict]:
+    rendered = subs_render_formats(best, settings)
+    primary_ext, primary_tag, _primary_text = rendered[0]
+    primary_target = target_video.with_name(f"{target_video.stem}.{primary_tag}.{primary_ext}")
+    manifest = subs_manifest_read(config)
+    existing_manifest = manifest.get(str(video_path.resolve())) or {}
+    allow_upgrade = bool(settings.get("allowUpgradeFromMt") and best and not best["isMt"])
+
+    plans: list[tuple[Path, bytes, str]] = []
+    mode = "installed"
+    backup_paths: list[str] = []
+    for ext, tag, text in rendered:
+        dest = target_video.with_name(f"{target_video.stem}.{tag}.{ext}")
+        data = text.encode("utf-8")
+        if os.path.lexists(dest):
+            if dest.is_symlink() or not dest.is_file():
+                raise RuntimeError(f"目标字幕不是安全普通文件: {dest.name}")
+            existing_digest = file_digest(dest)
+            new_digest = hashlib.sha256(data).hexdigest()
+            if existing_digest == new_digest:
+                plans.append((dest, data, "keep"))
+                continue
+            can_replace = (
+                dest == primary_target
+                and allow_upgrade
+                and existing_manifest.get("machineTranslated") is True
+                and existing_manifest.get("sha256") == existing_digest
+                and not best["isMt"]
+            )
+            if not can_replace:
+                if settings.get("noClobber", True):
+                    raise RuntimeError(f"目标字幕已存在且内容不同，noClobber 拒绝覆盖: {dest.name}")
+                raise RuntimeError(f"目标字幕已存在，禁止覆盖非本技能机翻记录的文件: {dest.name}")
+            plans.append((dest, data, "upgrade"))
+            mode = "upgraded_from_mt"
+        else:
+            plans.append((dest, data, "create"))
+
+    if dry_run:
+        for dest, data, action in plans:
+            if action == "upgrade":
+                backup_paths.append(f"<dry-run-backup:{dest.name}>")
+        return [dest for dest, _data, _action in plans], mode, {"rendered": len(plans)}
+
+    target_video.parent.mkdir(parents=True, exist_ok=True)
+    # Stage all files in target directory first so partial failures never leave half a multi-format set.
+    staged: list[tuple[Path, Path, str, str]] = []
+    try:
+        for dest, data, action in plans:
+            if action == "keep":
+                continue
+            temp = unique_partial_path(dest)
+            temp.write_bytes(data)
+            os.chmod(temp, 0o644)
+            if file_digest(temp) != hashlib.sha256(data).hexdigest():
+                raise RuntimeError("字幕临时文件校验失败")
+            staged.append((temp, dest, action, hashlib.sha256(data).hexdigest()))
+        for temp, dest, action, _digest in staged:
+            if action == "upgrade":
+                backup_dir = subs_backup_dir(config, settings)
+                backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                backup = backup_dir / f"{stamp}-{dest.name}"
+                shutil.copy2(dest, backup)
+                if file_digest(backup) != file_digest(dest):
+                    raise RuntimeError("MT 旧字幕备份校验失败，拒绝替换")
+                backup_paths.append(str(backup))
+                current_digest = file_digest(dest)
+                if current_digest != (existing_manifest.get("sha256") or current_digest):
+                    raise RuntimeError("MT 目标字幕在备份期间发生变化，拒绝替换")
+                os.replace(temp, dest)
+            elif action == "create":
+                install_no_clobber(temp, dest)
+        for temp, _dest, _action, _digest in staged:
+            temp.unlink(missing_ok=True)
+    finally:
+        for temp, _dest, _action, _digest in staged:
+            temp.unlink(missing_ok=True)
+
+    primary_digest = hashlib.sha256(dict((d.name, data) for d, data, _a in plans)[primary_target.name]).hexdigest()
+    record = {
+        "videoPath": str(video_path.resolve()),
+        "targetVideoPath": str(target_video.resolve()),
+        "releaseTag": best.get("releaseTag") or video_path.name,
+        "action": mode,
+        "provider": best["provider"],
+        "machineTranslated": bool(best["isMt"]),
+        "language": "zh",
+        "variant": best.get("variant"),
+        "convertedFrom": best.get("convertedFrom"),
+        "format": primary_ext,
+        "languageTag": primary_tag,
+        "sidecarName": primary_target.name,
+        "cjkRatio": best["quality"]["cjkRatio"],
+        "coverageRatio": best["quality"]["coverageRatio"],
+        "coverageBasis": best["quality"]["coverageBasis"],
+        "endDeltaSeconds": best["quality"]["endDeltaSeconds"],
+        "offsetsSeconds": best["timeline"]["offsetsSeconds"],
+        "appliedOffsetSeconds": best["appliedOffsetSeconds"],
+        "timelineIssue": best["timeline"]["timelineIssue"],
+        "referenceBasis": best["timeline"]["referenceBasis"],
+        "filteredAdCues": best["filteredAdCues"],
+        "sha256": primary_digest,
+        "backupPaths": backup_paths,
+    }
+    return [dest for dest, _data, _action in plans], mode, record
+
+
+def subs_process_video(
+    config: dict, video_path: Path, *, target_video: Path | None = None, media_type: str | None = None,
+    season: int | None = None, episode: int | None = None, default_season: int = 1, episode_offset: int = 0,
+    metadata: dict | None = None, providers_filter: list[str] | None = None, exclude: set[str] | None = None,
+    allow_mt_override: bool | None = None, allow_upgrade_override: bool | None = None,
+    force_subs: bool = False, dry_run: bool = False, offline: bool = False,
+) -> dict:
+    settings = subs_settings(config)
+    if not dry_run:
+        require_mounted_volume(video_path, "字幕处理媒体目录")
+    resolved_video = video_path.resolve()
+    media_type = media_type or "tv"
+    episode_offset = int(episode_offset)
+    season_value = season
+    episode_value = episode
+    if media_type == "tv":
+        parsed = episode_from_name(resolved_video, default_season, episode_offset)
+        if parsed:
+            season_value, episode_value = parsed
+        elif season_value is None or episode_value is None:
+            raise RuntimeError(f"无法识别集号: {resolved_video.name}；请传 --season/--episode")
+    else:
+        season_value = episode_value = None
+
+    target_video = target_video or resolved_video
+    staging = Path(tempfile.mkdtemp(prefix="media-downloader-subs-"))
+    os.chmod(staging, 0o700)
+    try:
+        work_for_cues = Path(tempfile.mkdtemp(prefix="cues-", dir=staging))
+        prior_manifest = subs_manifest_read(config).get(str(resolved_video.resolve())) or {}
+        prior_is_mt = prior_manifest.get("machineTranslated") is True
+        inventory = track_inventory(resolved_video)
+        decision = subs_existing_decision(settings_and_config(config), resolved_video, inventory, settings, work_for_cues, output_video=target_video)
+        title = (metadata or {}).get("title") or resolved_video.stem
+        ids = (metadata or {}).get("ids") or {}
+        tmdb_id = ids.get("tmdb")
+        imdb_id = ids.get("imdb")
+        if tmdb_id is None and (metadata or {}).get("id") and isinstance(metadata, dict) and metadata.get("source") == "tmdb":
+            tmdb_id = metadata.get("id")
+        target = {
+            "videoPath": resolved_video, "releaseTag": resolved_video.name, "title": title,
+            "mediaType": media_type, "season": season_value, "episode": episode_value,
+            "tmdbId": tmdb_id, "imdbId": imdb_id, "features": subs_release_features(resolved_video.name),
+            "decision": decision,
+        }
+        try:
+            moviehash, video_size = subs_moviehash(resolved_video)
+            target["moviehash"] = moviehash
+            target["videoSize"] = video_size
+        except OSError:
+            target["videoSize"] = inventory.get("durationSeconds") or 0
+
+        allow_mt = settings.get("allowMt", False) if allow_mt_override is None else bool(allow_mt_override)
+        allow_upgrade = settings.get("allowUpgradeFromMt", False) if allow_upgrade_override is None else bool(allow_upgrade_override)
+        eff_settings = dict(settings, allowUpgradeFromMt=allow_upgrade, allowMt=allow_mt)
+        base_record = {
+            "videoPath": str(resolved_video),
+            "targetVideoPath": str(target_video.resolve()),
+            "mediaType": media_type, "season": season_value, "episode": episode_value,
+            "releaseTag": resolved_video.name,
+            "ids": {k: v for k, v in (("tmdb", tmdb_id), ("imdb", imdb_id)) if v},
+            "undReview": bool(decision["classified"]["und"]),
+            "zhHkReview": bool(decision["classified"]["hk"]),
+            "bitmapsIgnored": len(decision["classified"]["bitmaps"]),
+        }
+
+        formats_preview = list(settings.get("outputFormats") or ["bilingual_ass"])
+        primary_ext_preview = "ass" if formats_preview[0] == "bilingual_ass" else "srt"
+        existing_primary = Path(target_video).with_name(f"{target_video.stem}.{subs_language_tag(settings)}.{primary_ext_preview}")
+        need_remote = force_subs or (allow_upgrade and prior_is_mt) or subs_needs_download(decision, settings, allow_upgrade, existing_primary.exists())
+        hard_info = {"hardSubCheck": "skipped", "hardSubDetected": False}
+        attempts: list[dict] = []
+        candidates: list[dict] = []
+        if need_remote:
+            candidates, attempts = subs_collect_candidates(
+                config, target, staging, providers_filter=providers_filter, exclude=exclude or set(),
+                allow_mt=allow_mt, offline=offline, persist=not dry_run,
+            )
+            best_non_mt = next((item for item in candidates if not item["isMt"]), None)
+            if best_non_mt is None and allow_mt and settings.get("ocrMode", "auto") != "off":
+                hard_info = subs_hard_sub_check(config, resolved_video, decision["duration"], settings, staging, should_try=True)
+                if hard_info["hardSubDetected"] and not force_subs:
+                    base_record.update({"action": "skipped_existing", "hardSubCheck": hard_info["hardSubCheck"], "hardSubDetected": True})
+                    if not dry_run:
+                        subs_manifest_upsert(config, resolved_video, base_record)
+                        subs_manual_upsert(config, resolved_video, None)
+                    return base_record
+                if hard_info.get("assumeHardSub") and not force_subs:
+                    base_record.update({"action": "skipped_existing", "hardSubCheck": hard_info["hardSubCheck"], "hardSubDetected": False, "note": "assumed_hard_sub_per_config"})
+                    if not dry_run:
+                        subs_manifest_upsert(config, resolved_video, base_record)
+                    return base_record
+
+        # Prefer non-MT over MT regardless of score; only when upgrading from MT can we replace an MT record.
+        chosen = None
+        non_mt_candidates = [item for item in candidates if not item["isMt"]]
+        if decision["completeSimplified"] and not force_subs and not (allow_upgrade and prior_is_mt):
+            base_record.update({
+                "action": "skipped_existing", "provider": "existing",
+                "machineTranslated": False, "reason": "existing_complete_simplified_text_subtitle",
+            })
+            if hard_info:
+                base_record.update(hard_info)
+            if not dry_run:
+                subs_manifest_upsert(config, resolved_video, base_record)
+                subs_manual_upsert(config, resolved_video, None)
+            return base_record
+        if decision["completeTw"] and settings.get("acceptZhTw", True) and subs_opencc_available() and not non_mt_candidates and not force_subs and not (allow_upgrade and prior_is_mt):
+            base_record.update({
+                "action": "skipped_existing", "provider": "existing",
+                "machineTranslated": False, "variant": "zh-TW", "reason": "existing_complete_zh_tw_text_subtitle",
+            })
+            if not dry_run:
+                subs_manifest_upsert(config, resolved_video, base_record)
+                subs_manual_upsert(config, resolved_video, None)
+            return base_record
+
+        if non_mt_candidates:
+            chosen = non_mt_candidates[0]
+        elif candidates and allow_mt:
+            # Avoid replacing nothing with MT if a primary file already exists and no-clobber is active.
+            if existing_primary.exists() and not force_subs and not dry_run:
+                chosen = None
+            else:
+                chosen = candidates[0]
+
+        if chosen is not None:
+            chosen["releaseTag"] = resolved_video.name
+            try:
+                installed, action, install_info = subs_install_outputs(
+                    config, resolved_video, target_video, chosen, eff_settings, dry_run=dry_run,
+                )
+            except RuntimeError as exc:
+                if settings.get("strict"):
+                    raise
+                message = subs_redact_secrets(str(exc))[:240]
+                base_record.update({
+                    "action": "dry_run" if dry_run else "skipped_existing",
+                    "conflict": message,
+                    "reason": "no_clobber_conflict",
+                    "attempts": attempts[:30],
+                })
+                if not dry_run:
+                    subs_manifest_upsert(config, resolved_video, base_record)
+                    subs_manual_upsert(config, resolved_video, None)
+                return base_record
+            else:
+                base_record.update(install_info)
+                base_record["action"] = "dry_run" if dry_run else action
+                base_record["plannedFiles"] = [str(p) for p in installed]
+                base_record["attempts"] = attempts[:30]
+                if hard_info:
+                    base_record.update(hard_info)
+                if not dry_run:
+                    subs_manifest_upsert(config, resolved_video, base_record)
+                    subs_manual_upsert(config, resolved_video, None)
+                return base_record
+
+        # No accepted candidate (or skipped due to noClobber on existing non-MT).
+        manual_entry = {
+            "title": title, "season": season_value, "episode": episode_value,
+            "releaseTag": resolved_video.name, "tmdbId": tmdb_id, "imdbId": imdb_id,
+            "reasons": [a for a in attempts if a.get("status") in {"rejected", "circuit_break", "error", "skipped"}][-20:],
+            "searchQuery": " ".join(part for part in (title, f"S{season_value:02d}E{episode_value:02d}" if media_type == "tv" else str((metadata or {}).get("year") or ""), "字幕") if part),
+            "dropInDir": str(subs_drop_in_dir(config, settings)),
+        }
+        reason_codes = ",".join(sorted({str(item.get("status")) for item in attempts if item.get("status") != "candidate_ok"})) or "no_provider_result"
+        base_record.update({
+            "action": "dry_run" if dry_run else ("manual_required" if not existing_primary.exists() else "skipped_existing"),
+            "manualRequiredReason": reason_codes,
+            "attempts": attempts[:30],
+            "manualRequired": manual_entry if not existing_primary.exists() else None,
+        })
+        if hard_info:
+            base_record.update(hard_info)
+        if not dry_run:
+            subs_manifest_upsert(config, resolved_video, base_record)
+            if base_record["action"] == "manual_required":
+                subs_manual_upsert(config, resolved_video, manual_entry)
+            else:
+                subs_manual_upsert(config, resolved_video, None)
+        return base_record
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def settings_and_config(config: dict) -> dict:
+    return config
+
+
+def subs_selected_videos(path: Path, args) -> list[Path]:
+    target = Path(path).expanduser()
+    try:
+        info = target.lstat()
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"字幕目标路径不存在: {target}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise RuntimeError("字幕目标不接受符号链接")
+    if stat.S_ISREG(info.st_mode):
+        if target.suffix.lower() not in VIDEO_EXTS:
+            raise RuntimeError("字幕目标文件必须是视频文件")
+        return [target]
+    if stat.S_ISDIR(info.st_mode):
+        return media_files(target)
+    raise RuntimeError("字幕目标必须是普通视频文件或目录")
+
+
+def command_subs(args) -> int:
+    config = load_config()
+    providers_filter = [part.strip() for part in args.sub_providers.split(",") if part.strip()] if args.sub_providers else None
+    exclude = {part.strip() for part in args.sub_exclude.split(",") if part.strip()} if args.sub_exclude else set()
+    dry_run = bool(args.dry_run)
+    offline = bool(args.offline or os.environ.get("MEDIA_DOWNLOADER_OFFLINE") == "1")
+    metadata = metadata_from_file(args.metadata) if getattr(args, "metadata", None) else {}
+    if args.sweep:
+        root_value = args.sweep
+        if not root_value and args.target:
+            raw_target = config.get("targets", {}).get(args.target)
+            configured_target = raw_target.get("path") if isinstance(raw_target, dict) else raw_target
+            if not configured_target:
+                raise RuntimeError(f"target 预设 {args.target} 不存在或未配置路径")
+            root_value = configured_target
+        elif not root_value:
+            raise RuntimeError("--sweep 需要目录路径，或搭配 --target 指定预设")
+        root = Path(str(root_value)).expanduser()
+        require_mounted_volume(root, "字幕巡检目录")
+        videos = subs_selected_videos(root, args)
+        title = args.title or root.stem
+    else:
+        if not args.source:
+            raise RuntimeError("subs 需要媒体路径，或使用 --sweep <目录>")
+        source_path = Path(args.source).expanduser()
+        if args.target and not source_path.exists():
+            raw_target = config.get("targets", {}).get(args.target)
+            configured_target = raw_target.get("path") if isinstance(raw_target, dict) else raw_target
+            if configured_target:
+                show_dir = resolve_path(configured_target) / sanitize_component(metadata.get("title") or args.title)
+                season_dir = show_dir / f"Season {args.season:02d}" if args.season is not None else show_dir
+                if season_dir.is_dir():
+                    source_path = season_dir
+        root = source_path
+        if root.is_dir():
+            require_mounted_volume(root, "字幕目录")
+        videos = subs_selected_videos(root, args)
+        title = args.title
+
+    results = []
+    for video in videos:
+        result = subs_process_video(
+            config, video, media_type=args.media_type, default_season=args.season if args.season is not None else 1,
+            episode_offset=args.episode_offset, metadata=metadata,
+            providers_filter=providers_filter, exclude=exclude,
+            allow_mt_override=True if args.allow_mt else None,
+            allow_upgrade_override=True if args.allow_upgrade_from_mt else None,
+            force_subs=bool(args.force_subs), dry_run=dry_run, offline=offline,
+        )
+        results.append(result)
+    payload = {
+        "version": VERSION,
+        "dryRun": dry_run,
+        "mode": "sweep" if args.sweep else "subs",
+        "title": title,
+        "count": len(results),
+        "manualRequired": sum(1 for item in results if item.get("action") == "manual_required"),
+        "results": results,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def subs_pipeline_hook(ctx: dict, plans: list[dict], args) -> None:
+    settings = subs_settings(ctx["config"])
+    requested = bool(getattr(args, "sub_auto", False) or settings.get("autoAfterProcess"))
+    if not requested:
+        return
+    if not settings.get("enabled", False) and not getattr(args, "sub_auto", False):
+        return
+    providers_filter = [part.strip() for part in (getattr(args, "subs_providers", None) or "").split(",") if part.strip()] or None
+    exclude = {part.strip() for part in (getattr(args, "subs_exclude", None) or "").split(",") if part.strip()}
+    summary = []
+    strict = bool(settings.get("strict", False))
+    for plan in plans:
+        output = plan.get("output")
+        if not output:
+            continue
+        try:
+            result = subs_process_video(
+                ctx["config"], Path(plan["source"]), target_video=Path(output),
+                media_type=ctx["mediaType"], season=plan.get("season"), episode=plan.get("episode"),
+                metadata=ctx.get("metadata") or {},
+                providers_filter=providers_filter, exclude=exclude,
+                allow_mt_override=True if getattr(args, "subs_allow_mt", False) else None,
+                allow_upgrade_override=True if getattr(args, "subs_allow_upgrade_from_mt", False) else None,
+                dry_run=bool(getattr(args, "subs_dry_run", False)),
+                offline=bool(args.offline or os.environ.get("MEDIA_DOWNLOADER_OFFLINE") == "1"),
+            )
+            summary.append({
+                "source": Path(plan["source"]).name,
+                "action": result.get("action"),
+                "provider": result.get("provider"),
+                "reason": result.get("reason") or result.get("manualRequiredReason") or result.get("conflict"),
+            })
+            log(ctx, f"字幕处理: {plan['source'].name} -> {result.get('action')} ({result.get('provider') or result.get('reason') or ''})")
+        except Exception as exc:
+            if strict:
+                raise
+            message = subs_redact_secrets(str(exc))[:200]
+            summary.append({"source": Path(plan["source"]).name, "action": "manual_required", "error": message})
+            log(ctx, f"字幕补全未完成（不阻塞视频交付）: {plan['source'].name} - {message}")
+    ctx["subsStatus"] = summary
+    status_update(ctx["id"], subsStatus=summary)
+
+
 def file_digest(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -4125,6 +6511,8 @@ def pipeline(args) -> int:
                 audioTrackMode="unchanged" if args.copy_original else ("selected" if selected_audio is not None else "all"),
             )
             (organize if args.copy_original else transcode)(ctx, plans)
+            if bool(getattr(args, "sub_auto", False)) or subs_settings(config).get("autoAfterProcess", False):
+                subs_pipeline_hook(ctx, plans, args)
             status_update(ctx["id"], phase="metadata", currentOperation="metadata", currentFile="")
             write_nfo(ctx, plans)
             write_artwork(ctx, plans)
@@ -4445,6 +6833,19 @@ def command_doctor(args) -> int:
         except RuntimeError:
             status = "unavailable"
         checks.append({"name": "download:output", "status": status, "path": redacted_path(download_root)})
+    subs_cfg = subs_settings(config)
+    enabled_subs_providers = [name for name, item in (subs_cfg.get("providers") or {}).items() if isinstance(item, dict) and item.get("enabled")]
+    subs_missing_optional = []
+    for tool_name in ("opencc", "tesseract", "alass", "ffsubsync"):
+        location = shutil.which(tool_name)
+        if not location:
+            subs_missing_optional.append(tool_name)
+        checks.append({"name": f"subs:tool:{tool_name}", "status": "ok" if location else "optional-missing", "path": redacted_path(location)})
+    checks.append({
+        "name": "subs",
+        "status": "ok" if subs_cfg.get("enabled") and enabled_subs_providers else ("optional-missing" if subs_cfg.get("enabled") else "disabled"),
+        "detail": f"enabled={bool(subs_cfg.get('enabled'))}; activeProviders={len(enabled_subs_providers)}; optionalMissing={','.join(subs_missing_optional) or 'none'}",
+    })
     bt_stop_timeout = int(config.get("btStopTimeoutSeconds", 600))
     if bt_stop_timeout > 3600:
         checks.append({"name": "download:bt-stop-timeout", "status": "warning", "detail": f"btStopTimeoutSeconds={bt_stop_timeout} 过长，建议 900-1800；超时前 aria2 不会放弃没有流量的 BT/磁力任务"})
@@ -4536,6 +6937,12 @@ def add_pipeline_arguments(parser: argparse.ArgumentParser, source_required: boo
     parser.add_argument("--sub-font", help="Optional font family for a burned subtitle (no platform-specific default)")
     parser.add_argument("--sub-size", type=int, help="Optional burned subtitle font size (1-200)")
     parser.add_argument("--sub-margin-v", type=int, help="Optional burned subtitle vertical margin (0-1000)")
+    parser.add_argument("--sub-auto", action="store_true", help="Also search and install missing Chinese subtitles after organizing/transcoding")
+    parser.add_argument("--subs-providers", help="Comma-separated subs provider names for this task")
+    parser.add_argument("--subs-exclude", help="Comma-separated subs provider names to exclude")
+    parser.add_argument("--subs-allow-mt", action="store_true", help="Allow machine-translated subtitles for this task")
+    parser.add_argument("--subs-allow-upgrade-from-mt", action="store_true", help="Allow replacing a previously recorded MT subtitle with official subtitle (with backup)")
+    parser.add_argument("--subs-dry-run", action="store_true", help="Plan subtitle additions without downloading or writing subtitle files")
     parser.add_argument("--allow-missing-artwork", action="store_true", help="For this task only, continue when required poster artwork is unavailable")
     parser.add_argument("--audio-tracks", help="Keep only these zero-based audio ordinals (comma-separated); default keeps all")
     parser.add_argument("--track-review-seconds", type=int, default=0, help="Wait this many seconds after acquisition for choose-tracks (0 disables review; maximum 300)")
@@ -4609,6 +7016,24 @@ def parser() -> argparse.ArgumentParser:
     repair.add_argument("--update-nfo", action="store_true", help="Update per-episode NFO only when reliable episode metadata is available")
     repair.add_argument("--apply", action="store_true", help="Apply the displayed repair plan; preview is the default")
     repair.set_defaults(handler=command_repair, media_type="tv")
+    subs_parser = commands.add_parser("subs", help="Search, validate, and install missing Chinese subtitles")
+    subs_parser.add_argument("title", nargs="?", help="Show or movie title")
+    subs_parser.add_argument("source", nargs="?", help="Video file or folder to process")
+    subs_parser.add_argument("--type", dest="media_type", choices=("tv", "movie"), default="tv")
+    subs_parser.add_argument("--season", type=int)
+    subs_parser.add_argument("--episode", type=int)
+    subs_parser.add_argument("--episode-offset", type=int, default=0)
+    subs_parser.add_argument("--providers", dest="sub_providers", help="Comma-separated provider names to use")
+    subs_parser.add_argument("--exclude", dest="sub_exclude", help="Comma-separated provider names to exclude")
+    subs_parser.add_argument("--allow-mt", action="store_true", help="Allow machine-translated subtitle fallback")
+    subs_parser.add_argument("--allow-upgrade-from-mt", action="store_true", help="Upgrade subtitles previously recorded as MT")
+    subs_parser.add_argument("--force-subs", action="store_true", help="Search even when a complete Chinese subtitle already exists (noClobber still applies)")
+    subs_parser.add_argument("--target", help="Archive target preset (used with --sweep or show-folder resolution)")
+    subs_parser.add_argument("--sweep", nargs="?", const="", help="Inspect an existing library root (or configured target preset) for missing subtitles")
+    subs_parser.add_argument("--metadata", help="Metadata JSON path supplying title/ids")
+    subs_parser.add_argument("--dry-run", action="store_true", help="Return planned actions without writing subtitle files or state")
+    subs_parser.add_argument("--offline", action="store_true")
+    subs_parser.set_defaults(handler=command_subs, media_type="tv")
     for name in ("ingest", "resume", "download"):
         add_pipeline_arguments(commands.add_parser(name, help="Acquire, transcode, organize, and archive/deliver"), source_required=False)
     for name in ("adopt", "process"):
