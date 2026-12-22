@@ -1832,6 +1832,207 @@ def assert_subs_contract(root: Path):
         assert imp_bad["results"][0]["action"] == "manual_required"
         assert imp_bad["results"][0].get("agentFallback", {}).get("keywords"), imp_bad
 
+        # --- New P0/P1 regressions for v0.6.0 ---
+        # 1) 503 failure does NOT increment dailyDownloadCount; only attemptFailures; successful download respects server 'remaining'.
+        class CountHandler(http.server.BaseHTTPRequestHandler):
+            mode = "fail"
+            calls = []
+
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                CountHandler.calls.append(("GET", self.path))
+                if CountHandler.mode == "fail":
+                    b = json.dumps({"message": "Service temporarily overloaded"}).encode()
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                b = srt_text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+                CountHandler.calls.append(("POST", self.path))
+                if self.path.endswith("/download"):
+                    if CountHandler.mode == "fail":
+                        b = b'{"message":"503 quota backend"}'
+                        self.send_response(503)
+                    else:
+                        b = json.dumps({"link": f"http://127.0.0.1:{self.server.server_address[1]}/ok.srt", "file_name": "CountMovie.srt", "remaining": 2}).encode()
+                        self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+
+        cnt_srv = SubServer(("127.0.0.1", 0), CountHandler)
+        cnt_th = threading.Thread(target=cnt_srv.serve_forever, daemon=True)
+        cnt_th.start()
+        try:
+            c_port = cnt_srv.server_address[1]
+            c_prov = {
+                "name": "opensubtitles", "enabled": True, "type": "api", "apiFlavor": "opensubtitles",
+                "baseUrl": f"http://127.0.0.1:{c_port}", "allowPrivate": True,
+                "dailyBudget": 5, "retries": 0, "rateLimitSeconds": 0,
+                "auth": {"type": "api_key_header", "authHeader": "Api-Key", "apiKeyEnv": "C_KEY"},
+            }
+            c_cfg = {"stateDir": str(subs_dir / "cnt-state"), "subs": {"providers": {"opensubtitles": c_prov}}}
+            orig_sleep2 = module.time.sleep
+            module.time.sleep = lambda _s: None
+            try:
+                with patch.dict(os.environ, {"C_KEY": "abc"}):
+                    try:
+                        module.subs_download_opensubtitles(c_cfg, "opensubtitles", c_prov, {"fileId": 1, "releaseName": "CountMovie"}, subs_dir, persist=True)
+                        raise AssertionError("expected 503 failure")
+                    except RuntimeError:
+                        pass
+            finally:
+                module.time.sleep = orig_sleep2
+            st_fail = json.loads((subs_dir / "cnt-state" / "subs" / "provider-state.json").read_text())["opensubtitles"]
+            assert int(st_fail.get("dailyDownloadCount", 0)) == 0 and int(st_fail.get("attemptFailures", 0)) >= 1, st_fail
+
+            # Now succeed -> dailyDownloadCount increments by 1, lastServerRemaining=2 and dailyDownloadCount synced to 5-2=3.
+            CountHandler.mode = "ok"
+            # Override do_GET for ok download link:
+            orig_do_get = CountHandler.do_GET
+
+            def do_get_ok(self_h):
+                if self_h.path.startswith("/ok.srt"):
+                    raw_b = srt_text.encode("utf-8")
+                    self_h.send_response(200)
+                    self_h.send_header("Content-Type", "application/octet-stream")
+                    self_h.send_header("Content-Length", str(len(raw_b)))
+                    self_h.end_headers()
+                    self_h.wfile.write(raw_b)
+                    return
+                orig_do_get(self_h)
+
+            CountHandler.do_GET = do_get_ok
+            module.subs_update_provider_state(c_cfg, "opensubtitles", lambda r: r.pop("disabledUntilEpoch", None), persist=True)
+            with patch.dict(os.environ, {"C_KEY": "abc"}):
+                module.subs_download_opensubtitles(c_cfg, "opensubtitles", c_prov, {"fileId": 2, "releaseName": "CountMovie"}, subs_dir, persist=True)
+            st_ok = json.loads((subs_dir / "cnt-state" / "subs" / "provider-state.json").read_text())["opensubtitles"]
+            assert st_ok.get("lastServerRemaining") == 2 and int(st_ok.get("dailyDownloadCount", 0)) == 3, st_ok
+        finally:
+            cnt_srv.shutdown()
+            cnt_srv.server_close()
+
+        # 2) --import-file with --also-file, tag sanitation and --source-kind mt
+        tag_zh = (
+            "1\n00:00:00,400 --> 00:00:01,800\n{\an8}<i>第一句斜体中文对白字幕测试内容</i>\\N Dialogue: 999注入测试\n\n"
+            "2\n00:00:01,850 --> 00:00:03,100\n{\fs80}第二句放大标签中文对白内容{\fs60}继续\n\n"
+            "3\n00:00:03,150 --> 00:00:03,950\n第三句中文对白字幕完成收尾内容\n"
+        )
+        tag_en = (
+            "1\n00:00:00,400 --> 00:00:01,800\nFirst English line\n\n"
+            "2\n00:00:01,850 --> 00:00:03,100\nSecond English line\n\n"
+            "3\n00:00:03,150 --> 00:00:03,950\nThird English line\n"
+        )
+        zh_file = subs_dir / "imp-zh.srt"
+        en_file = subs_dir / "imp-en.srt"
+        zh_file.write_text(tag_zh, encoding="utf-8")
+        en_file.write_text(tag_en, encoding="utf-8")
+        imp_cfg2 = dict(cfg)
+        imp_cfg2["subs"] = {**cfg["subs"], "providers": {"opensubtitles": {"enabled": False, "type": "api"}}, "dropInDir": str(subs_dir / "alt-empty-drop"), "fontName": "PingFang SC"}
+        imp_env2 = {**subs_env, "MEDIA_DOWNLOADER_CONFIG": str(write_config(subs_dir / "config-imp2.json", imp_cfg2))}
+        imp_m2 = subs_dir / "ImpBilingual.mkv"
+        make_video(imp_m2, seconds=4)
+        res_bil = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "ImpBilingual", str(imp_m2), "--type", "movie",
+            "--import-file", str(zh_file), "--also-file", str(en_file), "--source-kind", "mt",
+        ], env=imp_env2).stdout)
+        assert res_bil["results"][0]["action"] == "installed" and res_bil["results"][0]["machineTranslated"] is True, res_bil
+        ass_out = (subs_dir / "ImpBilingual.zh.ass").read_text(encoding="utf-8")
+        assert r"{\i1}第一句斜体中文对白字幕测试内容{\i0}" in ass_out, ass_out
+        assert "an8" not in ass_out and "fs80" not in ass_out and "fs60" not in ass_out, ass_out
+        dialogue_lines = [ln for ln in ass_out.splitlines() if ln.strip().startswith("Dialogue:")]
+        assert len(dialogue_lines) == 3, ass_out
+        assert "First English line" in ass_out and "Third English line" in ass_out, ass_out
+
+        # 3) Declarative provider config (SubDL-style search.map + download.url) end-to-end
+        dec_dl_hits = []
+
+        class DeclHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/search"):
+                    body = json.dumps({"subtitles": [{"id": "sub-99", "release_name": "DeclMovie.1080p.WEB", "url": ""}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/dl/sub-99"):
+                    dec_dl_hits.append(self.path)
+                    body = srt_text.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        dec_srv = SubServer(("127.0.0.1", 0), DeclHandler)
+        dec_th = threading.Thread(target=dec_srv.serve_forever, daemon=True)
+        dec_th.start()
+        try:
+            d_port = dec_srv.server_address[1]
+            dec_prov = {
+                "name": "subdl_test", "enabled": True, "type": "api",
+                "baseUrl": f"http://127.0.0.1:{d_port}", "allowPrivate": True,
+                "priority": 1, "rateLimitSeconds": 0,
+                "auth": {"type": "none"},
+                "search": {
+                    "url": f"http://127.0.0.1:{d_port}/search?q={{title}}",
+                    "map": {"items": "$.subtitles[*]", "id": "$.id", "title": "$.release_name"},
+                },
+                "download": {"url": f"http://127.0.0.1:{d_port}/dl/{{id}}"},
+            }
+            dec_cfg = {**cfg, "stateDir": str(subs_dir / "decl-state"), "subs": {**cfg["subs"], "providers": {"subdl_test": dec_prov}, "dropInDir": str(subs_dir / "alt-empty-drop")}}
+            dec_env = {**subs_env, "MEDIA_DOWNLOADER_CONFIG": str(write_config(subs_dir / "config-decl.json", dec_cfg)), "MEDIA_DOWNLOADER_OFFLINE": ""}
+            dec_movie = subs_dir / "DeclMovie.mkv"
+            make_video(dec_movie, seconds=4)
+            dec_res = json.loads(run([
+                sys.executable, str(SCRIPT), "subs", "DeclMovie", str(dec_movie), "--type", "movie",
+            ], env=dec_env).stdout)
+            assert dec_res["results"][0]["action"] == "installed" and dec_res["results"][0]["provider"] == "subdl_test", dec_res
+            assert dec_dl_hits == ["/dl/sub-99"], dec_dl_hits
+        finally:
+            dec_srv.shutdown()
+            dec_srv.server_close()
+
+        # 4) Identity mismatch blocks download at zero quota consumption on custom/declarative candidates too.
+        id_prov = dict(dec_prov)
+        id_prov["name"] = "id_block_test"
+        dec_dl_hits.clear()
+        id_cfg = {**dec_cfg, "stateDir": str(subs_dir / "idblk-state"), "subs": {**dec_cfg["subs"], "providers": {"id_block_test": {**id_prov, "priority": 1}}, "dropInDir": str(subs_dir / "alt-empty-drop")}}
+        id_env = {**dec_env, "MEDIA_DOWNLOADER_CONFIG": str(write_config(subs_dir / "config-idblk.json", id_cfg))}
+        id_movie = subs_dir / "CompletelyDifferentFilm.mkv"
+        make_video(id_movie, seconds=4)
+        id_res = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "CompletelyDifferentFilm", str(id_movie), "--type", "movie",
+        ], env=id_env).stdout)
+        assert id_res["results"][0]["action"] == "manual_required"
+        assert dec_dl_hits == [], f"identity mismatch must never trigger download: {dec_dl_hits}"
+
+        # 5) subs sweep --root DIR --report summary shape
+        rep_res = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "sweep", "--root", str(subs_dir / "incoming"), "--type", "tv", "--dry-run", "--report", "--offline",
+        ], env=subs_env).stdout)
+        assert "report" in rep_res and "missingCount" in rep_res["report"] and "byAction" in rep_res["report"], rep_res.get("report")
+
         # Identity triple-gate checks:
         t_target = {"title": "Trust No One: The Hunt for the Crypto King", "year": 2022, "tmdbId": 936000, "imdbId": "tt16494320", "features": {}}
         # Candidate for Death on the Nile with different IDs must be rejected even if titleMatchRatio was misread high.
@@ -2172,7 +2373,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.5.7 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.6.0 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2657,7 +2858,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.5.7"
+            assert doctor_payload["version"] == "0.6.0"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -2795,7 +2996,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.5.7" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.6.0" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

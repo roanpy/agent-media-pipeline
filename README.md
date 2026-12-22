@@ -273,3 +273,23 @@ When online subtitle providers fail (e.g. OpenSubtitles returns HTTP 503 with qu
    - `./run.sh subs "<Title>" "<VideoPath>" --type movie --import-url "https://.../sub.srt"`
    - Imports run the full safety and quality gates (safe unpacking, Big5/GB18030 → UTF-8, opencc conversion, CJK ratio, coverage, timeline checks, `noClobber`, standard `.zh.ass` naming) and consume **zero OpenSubtitles API quota**.
 - **Better error detail**: HTTP 503 responses from OpenSubtitles parse the server's `message`/`errors` body (surfacing VIP/subscription restrictions explicitly and avoiding pointless immediate retries when the message says VIP/premium is required).
+
+
+### Declarative providers, SubDL, safe import & sweep reports (v0.6.0)
+
+- **Declarative JSON API providers (no code changes needed)**: any provider with `type: "api"` can declare `search` and `download` blocks in private `config.json`. Supported placeholder tokens include `{title}`, `{year}`, `{season}`, `{episode}`, `{sxxexx}`, `{imdbId}`, `{tmdbId}`, `{moviehash}`. Example (SubDL is included as an optional disabled template in `config.example.json`, using `SUBDL_API_KEY` env or `auth.apiKeyFile`):
+  ```json
+  {
+    "name": "subdl", "enabled": true, "type": "api", "priority": 4,
+    "auth": {"type": "token_param", "apiKeyEnv": "SUBDL_API_KEY", "tokenParam": "api_key"},
+    "search": {
+      "url": "https://api.subdl.com/api/v1/subtitles",
+      "params": {"imdb_id": "{imdbId}", "languages": "ZH", "subs_per_page": "20"},
+      "map": {"items": "$.subtitles[*]", "id": "$.id", "title": "$.release_name", "url": "$.url", "lang": "$.language"}
+    }
+  }
+  ```
+- **Honest download quota accounting**: `dailyDownloadCount` only increments when a download link is actually issued by the provider; failed downloads (including HTTP 503) increment `attemptFailures` separately. When OpenSubtitles returns `remaining` (or `X-RateLimit-Remaining`), it is stored as `lastServerRemaining` and reconciled with the local budget.
+- **Safer imports**: `--import-file` accepts `--also-file <english.srt>` to merge Simplified Chinese on top and English below in the bilingual ASS (with time-overlap merging); `<i>`/`<b>` tags normalize to `{\i1}`/`{\b1}`, layout overrides like `{\an8}`/`{\fs80}` and `\N` newline injection are sanitized. `--source-kind official|human|mt` sets manifest `sourceKind` and `machineTranslated` explicitly (user imports are honored even when automatic web MT search is off). `--import-url` supports `--allow-domain a.com,b.com` host allowlists plus archive size/extraction guards.
+- **Optional external aligners**: set `subs.allowExternalAligner: true` (default `false`) to let `subs` try local `ffsubsync` (`alignMediaPath`) or `alass` (`alignReferenceSrt`) when constant-offset timeline checks fail, re-running quality checks on the result.
+- **Library sweep reports**: `./run.sh subs sweep --root "/path/to/library" --type movie --dry-run --report` (or `--sweep <dir> --report`) adds `report` to the JSON output with `missingCount`, `missingList`, `byAction`, `byProvider`, per-source `sourceHitRate`, and `mtShareOfInstalled`. Reports are local CLI/JSON output only; sending summaries to Telegram or scheduling cron is left to your own automation.

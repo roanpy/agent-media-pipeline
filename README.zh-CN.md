@@ -274,3 +274,12 @@ python3 /path/to/skill-creator/scripts/quick_validate.py .
    - `./run.sh subs "<标题>" "<视频路径>" --type movie --import-url "https://.../sub.srt"`
    - 导入走完整的解包防穿越、Big5/GB18030 转 UTF-8、`opencc` 简繁转换、CJK 占比、覆盖率与时间轴校验、`noClobber` 保护和标准 `.zh.ass` 命名，**完全不消耗 OpenSubtitles 下载配额**。
 - **503 真实原因透传**：解析 OpenSubtitles 返回体中的 `message`/`errors`，如果是 VIP 会员专享限制会直接报错原因并避免无意义立即重试。
+
+
+### 声明式源、SubDL、安全导入与巡检报告（v0.6.0）
+
+- **声明式 API 源（只改配置不改代码）**：任何 `type: "api"` 的字幕源都可以在私有 `config.json` 里写 `search` 与 `download` 块，支持 `{title}`、`{year}`、`{season}`、`{episode}`、`{sxxexx}`、`{imdbId}`、`{tmdbId}`、`{moviehash}` 占位符和 `$.subtitles[*]` 路径映射。`config.example.json` 已附默认关闭的 **SubDL** 模板（用环境变量 `SUBDL_API_KEY` 或 `auth.apiKeyFile` 提供 key）。
+- **下载额度精确记账**：`dailyDownloadCount` 只在服务端真正签发下载链接时 +1；503 等失败单独计入 `attemptFailures`。OpenSubtitles 返回的 `remaining` 或响应头余量会写入 `lastServerRemaining` 并据此校准额度。
+- **导入功能增强**：`--import-file` 配合 `--also-file <英文.srt>` 可生成“中上英下”的双语 ASS（按时间重叠合并）；自动把 `<i>`/`<b>` 转为 `{\i1}`/`{\b1}`，清除 `{\an8}`/`{\fs80}` 等干扰标签并防止 `\N` 注入新开事件；`--source-kind official|human|mt` 明确指定来源类型（用户主动导入的字幕不受自动联网 MT 开关拦截）；`--import-url` 支持 `--allow-domain` 域名白名单。
+- **可选外部对齐**：开启 `subs.allowExternalAligner: true`（默认 false）后，若字幕时间轴不匹配且本机装有 `ffsubsync` 或 `alass`，可尝试外部对齐并复检质量。
+- **库级巡检报告**：执行 `./run.sh subs sweep --root "/path/to/library" --type movie --dry-run --report`（或 `--sweep <dir> --report`），输出 `report` 字段，包含 `missingCount`（缺字幕数）、`missingList`（缺字幕清单）、各源 `sourceHitRate`（命中率）与 `mtShareOfInstalled`（机翻占比）。报告仅输出到本地终端/JSON，不自动向 Telegram 推送，也不自动创建定时任务。

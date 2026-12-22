@@ -185,6 +185,16 @@ OpenSubtitles is only ONE optional subtitle provider. Never stop after it fails:
    ```
    `--import-file` / `--import-url` skip all online providers, consume **zero OpenSubtitles quota**, and run the full pipeline safety gates: archive traversal checks, `.txt`/ad removal, encoding detection (Big5/GB18030/UTF-8 → UTF-8), `zh-TW` conversion via opencc, CJK ratio, coverage, end-time and timeline checks, standard `<VideoStem>.zh.ass` naming, and `noClobber` protection. Only after quality gates pass does the subtitle install beside the video and clear `manual_required`.
 
+## Declarative providers and enhanced imports (v0.6.0)
+
+- Custom `api` subtitle providers can use declarative `search`/`download` blocks (`url`, `params`, `map.items`, `map.title`, `map.url`/`map.id`, `download.url` with `{id}`). SubDL is provided as a disabled template in `config.example.json` (set `SUBDL_API_KEY` or `auth.apiKeyFile` and `enabled: true`). TMDB metadata is only used for `ids`/`originalTitle`, never as a subtitle source.
+- Daily download quota (`dailyDownloadCount`) only increments on successful download issuance; failed requests increment `attemptFailures`. Server-reported `remaining` is written to `lastServerRemaining` in `stateDir/subs/provider-state.json`.
+- When importing subtitles found by the agent:
+  - Add `--also-file <english.srt>` to produce bilingual ASS (Chinese above, English below); `<i>`/`<b>` and `\N` are sanitized.
+  - Pass `--source-kind official|human|mt` to label provenance accurately in manifest (`machineTranslated` derives from this).
+  - For `--import-url`, pass `--allow-domain` to restrict downloadable hosts.
+- For library audits without touching files, run `./run.sh subs sweep --root "<LibraryDir>" --type movie|tv --dry-run --report` and summarize `report.missingCount`, `report.missingList`, `report.sourceHitRate`, and `report.mtShareOfInstalled` to the user.
+
 ## Source behavior
 
 - `auto` selects local for regular local files/directories, aria2 for magnet/`.torrent`/clear direct-media URLs, and yt-dlp for other HTTP(S) pages.

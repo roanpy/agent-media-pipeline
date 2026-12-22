@@ -136,9 +136,22 @@
     "requireArtwork": true
   },
   "customWords": {
-    "ignore": ["全39集", "更新至"],
-    "replace": [{"from": "第12话", "to": "E12"}],
-    "episodeOffset": [{"pattern": "(?i)shows?-name", "offset": 50}]
+    "ignore": [
+      "全39集",
+      "更新至"
+    ],
+    "replace": [
+      {
+        "from": "第12话",
+        "to": "E12"
+      }
+    ],
+    "episodeOffset": [
+      {
+        "pattern": "(?i)shows?-name",
+        "offset": 50
+      }
+    ]
   },
   "subs": {
     "enabled": false,
@@ -252,7 +265,48 @@
         },
         "rateLimitSeconds": 5,
         "onChallenge": "circuit_break"
+      },
+      "subdl": {
+        "name": "subdl",
+        "enabled": false,
+        "type": "api",
+        "priority": 4,
+        "baseUrl": "https://api.subdl.com",
+        "media": [
+          "movie",
+          "tv"
+        ],
+        "rateLimitSeconds": 3,
+        "dailyBudget": 0,
+        "onChallenge": "circuit_break",
+        "auth": {
+          "type": "token_param",
+          "apiKeyEnv": "SUBDL_API_KEY",
+          "tokenParam": "api_key"
+        },
+        "search": {
+          "url": "https://api.subdl.com/api/v1/subtitles",
+          "params": {
+            "imdb_id": "{imdbId}",
+            "languages": "ZH",
+            "subs_per_page": "20"
+          },
+          "map": {
+            "items": "$.subtitles[*]",
+            "id": "$.id",
+            "title": "$.release_name",
+            "url": "$.url",
+            "lang": "$.language"
+          }
+        }
       }
+    },
+    "llm": {
+      "enabled": false,
+      "baseUrl": "",
+      "apiKeyEnv": "LLM_API_KEY",
+      "model": "",
+      "apiKeyFile": ""
     }
   }
 }
