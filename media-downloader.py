@@ -6234,13 +6234,13 @@ def subs_hard_sub_check(config: dict, video_path: Path, duration: float, setting
     frame_count = int(settings.get("ocrFrames", 12))
     frame_count = max(10, min(15, frame_count))
     frame_count = max(4, min(12, int(settings.get("ocrSampleTiles", 6))))
-    interval = max(5.0, duration / (frame_count + 1))
+    interval = max(2, int(duration / (frame_count + 1)))
     # One ffmpeg pass tiling bottom-20% crops into a single sheet, then ONE tesseract call (avoids N subprocess startups).
     sheet_path = sample_dir / "sheet.png"
-    vf = f"select='not(mod(n\,{max(1, int(23.976 * interval))}))',crop=iw:ih*0.2:0:ih*0.8,scale=640:-1,tile=1x{frame_count}"
+    vf = f"fps=1/{interval},crop=iw:ih*0.2:0:ih*0.8,scale=640:-1,tile=1x{frame_count}"
     cmd = [
         ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-i", str(video_path), "-vf", vf, "-frames:v", "1", "-vsync", "vfr", "-y", str(sheet_path),
+        "-i", str(video_path), "-vf", vf, "-frames:v", "1", "-y", str(sheet_path),
     ]
     cjk_chars = 0
     try:
