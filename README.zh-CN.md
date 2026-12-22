@@ -191,7 +191,7 @@ yt-dlp 来源不写 `--format` 时选择最佳可用流；需要限制质量时�
 
 配额与大文件性能保护规则：
 
-- **电影默认自动补、电视剧按需补（两者都先查已有字幕）**：开启 `subs.enabled: true` 与 `subs.autoAfterProcess: true` 后，`ingest`/`adopt`/`organize` 在转码/整理完成后、归档前会自动检查字幕。**无论电影还是电视剧，都优先检查内嵌轨和旁边已有的外挂字幕**：只要已有完整、非 forced 的中文字幕轨就直接保留（`skipped_existing`），绝不联网搜索、不重复下载也不覆盖（`noClobber`）。确认缺中文字幕时，电影默认自动去联网字幕源搜索（`autoMovieOnline: true`）；电视剧默认只查本地缓存和 `dropInDir`（`autoTvOnline: false`），不消耗联网字幕源的下载配额。想给某部电视剧临时开启联网搜索时，在该次命令加 `--sub-auto` 即可。
+- **电影默认自动补、电视剧按需补（两者都先查已有字幕）**：开启 `subs.enabled: true` 与 `subs.autoAfterProcess: true` 后，`ingest`/`adopt`/`organize` **先把视频转码/整理、写好 NFO 海报并归档/交付完成，最后才检查并补字幕**，字幕直接写到最终交付视频旁边（记录真实交付路径，不受工作区清理影响）。字幕源故障不会耽误视频交付。**无论电影还是电视剧，都优先检查内嵌轨和旁边已有的外挂字幕**：只要已有完整、非 forced 的中文字幕轨就直接保留（`skipped_existing`），绝不联网搜索、不重复下载也不覆盖（`noClobber`）。确认缺中文字幕时，电影默认自动去联网字幕源搜索（`autoMovieOnline: true`）；电视剧默认只查本地缓存和 `dropInDir`（`autoTvOnline: false`），不消耗联网字幕源的下载配额。想给某部电视剧临时开启联网搜索时，在该次命令加 `--sub-auto` 即可。
 
 - **免费搜索与下载配额分开**：`dailyBudget` 只限制真实的字幕下载调用（`dailyDownloadCount` 单独计数），免费搜索不占用下载配额。对有 `dailyBudget` 的源（例如免费 OpenSubtitles 每天 5 次），单轮**默认最多只下载 `maxDownloadsPerRun` 个候选（默认 1）**，一个合格即停止，剩余额度留给后续或人工选择。`--dry-run` **绝不调用下载接口**，只发免费搜索请求并返回 `search_hit_dry_run` 候选清单。OpenSubtitles 的 `userAgent` 默认使用 `AgentMediaPipeline v0.5.2` 规范格式。
 - **大文件快路径**：先读取并校验几 KB 的外挂字幕，一条合格即直接判定完成，不再扫描 GB 级内嵌字幕。英文参考轨最多只抽一条最佳普通英文轨（跳过 SDH/forced），受 `subs.probeTimeoutSeconds`（默认 `45` 秒）超时保护；超时或抽取失败会写入 24 小时负缓存并降级为片长/自身跨度校验（`referenceBasis: "duration_only"`），绝不让整轮卡死。
@@ -254,3 +254,11 @@ python3 /path/to/skill-creator/scripts/quick_validate.py .
 ## 许可证
 
 项目源码使用 [MIT License](LICENSE)。FFmpeg、aria2、yt-dlp、Plex、TMDB、Jackett、Prowlarr 及各支持网站是独立项目或服务，适用各自许可证和条款。
+
+
+**多字幕源可插拔与身份安全（v0.5.5）**：
+
+- **OpenSubtitles 只是可选源之一**：未配置 `OPENSUBTITLES_API_KEY`、禁用 `opensubtitles` 或它处于冷却期时，`local_cache`、`dropInDir` 以及任何已启用 `api`（自定义接口）、ASSRT 等源会按 `priority` 正常参与搜索与下载，完全不绑死某一家。
+- **用英文原名与 ID 检索**：优先取 `metadata.originalTitle` 和 `ids.tmdb`/`ids.imdb`（或同目录 `.nfo` 里的 `originaltitle`/`uniqueid`）去搜索，避免拿中文片名去英文源搜不到。
+- **下载前三重身份门**：下载接口调用前先核对 `feature_details` 里的 TMDB/IMDb ID 和年份，不一致或命中 `Asylum` 山寨关键词直接跳过（0 配额消耗）；OpenSubtitles 自带的 `machine_translated`/`ai_translated` 标记也会被识别，需 `--allow-mt` 才允许使用。
+- **503 与验证码区分**：HTTP 503 视为服务端临时过载，做短退避重试，失败也只冷却 `transientCooldownSeconds`（默认 10 分钟），不会像人机验证那样直接熔断 1 小时。

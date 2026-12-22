@@ -1600,6 +1600,11 @@ def assert_subs_contract(root: Path):
         delivered_season = delivered_dir / "Season 02"
         assert (delivered_season / "PipeShow - S02E01.mkv").is_file()
         assert (delivered_season / "PipeShow - S02E01.zh.ass").is_file()
+        # Subtitle hook runs AFTER delivery: manifest targetVideoPath must point to delivered video, not cleaned workspace.
+        pipe_manifest = json.loads((state_dir / "subs" / "manifest.json").read_text(encoding="utf-8"))
+        pipe_rec = next((v for k, v in pipe_manifest.items() if k.endswith("PipeShow.S02E01.mkv")), None)
+        assert pipe_rec and Path(pipe_rec["targetVideoPath"]).resolve() == (delivered_season / "PipeShow - S02E01.mkv").resolve(), pipe_rec
+        assert ".media-downloader-work" not in pipe_rec["targetVideoPath"]
         assert not (delivered_dir / "PipeShow.S02E01.srt").exists()
         # Workspaces cleaned after delivery.
         work_root = subs_dir / "base" / ".media-downloader-work"
@@ -1690,6 +1695,129 @@ def assert_subs_contract(root: Path):
             assert warn is None and "繁体中文" in converted and opencc_backend is not None
 
         # Doctor must include subs checks without failing for missing optional tools.
+        # Multi-provider proof: OpenSubtitles completely absent/disabled -> a generic configured API provider still installs subtitles.
+        alt_hits = []
+
+        class AltApiHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                alt_hits.append(self.path)
+                body = json.dumps({"results": [{"title": "AltMovie.2024.1080p.WEB-DL.zh-CN.srt", "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/alt-sub.srt"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        alt_srv = SubServer(("127.0.0.1", 0), AltApiHandler)
+        alt_th = threading.Thread(target=alt_srv.serve_forever, daemon=True)
+        alt_th.start()
+        try:
+            orig_alt_get = AltApiHandler.do_GET
+            alt_content = srt_text.replace("第一句中文对白字幕测试内容", "自定义源字幕第一句对白内容")
+
+            def alt_get(self_h):
+                if self_h.path.startswith("/alt-sub"):
+                    raw_b = alt_content.encode("utf-8")
+                    self_h.send_response(200)
+                    self_h.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self_h.send_header("Content-Length", str(len(raw_b)))
+                    self_h.end_headers()
+                    self_h.wfile.write(raw_b)
+                    return
+                orig_alt_get(self_h)
+
+            AltApiHandler.do_GET = alt_get
+            alt_port = alt_srv.server_address[1]
+            alt_cfg = {
+                **cfg,
+                "stateDir": str(subs_dir / "alt-state"),
+                "subs": {
+                    **cfg["subs"], "enabled": True, "allowMt": False, "maxEndDeltaSeconds": 90,
+                    "dropInDir": str(subs_dir / "alt-empty-drop"),
+                    "providers": {
+                        "local_cache": {"name": "local_cache", "enabled": True, "type": "local_cache", "priority": 1},
+                        "alt_custom_api": {
+                            "name": "alt_custom_api", "enabled": True, "type": "api",
+                            "baseUrl": f"http://127.0.0.1:{alt_port}", "allowPrivate": True,
+                            "priority": 2, "rateLimitSeconds": 0,
+                            "auth": {"type": "none"},
+                        },
+                    },
+                },
+            }
+            (subs_dir / "alt-empty-drop").mkdir()
+            alt_cfg_path = write_config(subs_dir / "config-alt.json", alt_cfg)
+            alt_env = {k: v for k, v in subs_env.items() if k != "MEDIA_DOWNLOADER_OFFLINE"}
+            alt_env["MEDIA_DOWNLOADER_CONFIG"] = str(alt_cfg_path)
+            alt_movie = subs_dir / "AltMovie.mkv"
+            make_video(alt_movie, seconds=4)
+            alt_res = json.loads(run([
+                sys.executable, str(SCRIPT), "subs", "AltMovie", str(alt_movie), "--type", "movie",
+            ], env=alt_env).stdout)
+            assert alt_res["results"][0]["action"] == "installed" and alt_res["results"][0]["provider"] == "alt_custom_api", alt_res
+            assert alt_movie.with_name("AltMovie.zh.ass").is_file()
+            assert alt_hits, "custom API provider should have been queried"
+        finally:
+            alt_srv.shutdown()
+            alt_srv.server_close()
+
+        # Identity triple-gate checks:
+        t_target = {"title": "Trust No One: The Hunt for the Crypto King", "year": 2022, "tmdbId": 936000, "imdbId": "tt16494320", "features": {}}
+        # Candidate for Death on the Nile with different IDs must be rejected even if titleMatchRatio was misread high.
+        wrong_cand = {"providerKind": "opensubtitles", "kind": "opensubtitles", "tmdbId": 505600, "imdbId": 550000, "featureYear": 2022, "featureTitle": "Death on the Nile", "releaseName": "Death.on.the.Nile.2022.1080p.WEB"}
+        ok_bad, why_bad = module.subs_candidate_identity_ok(wrong_cand, t_target)
+        assert not ok_bad and "mismatch" in why_bad
+        right_cand = {"providerKind": "opensubtitles", "kind": "opensubtitles", "tmdbId": 936000, "imdbId": "tt16494320", "featureYear": 2022, "featureTitle": "Trust No One", "releaseName": "Trust.No.One.2022.1080p.WEB"}
+        ok_good, why_good = module.subs_candidate_identity_ok(right_cand, t_target)
+        assert ok_good and why_good == "id_match"
+        # Spoof studio keyword blocked when not part of target title.
+        spoof_cand = {"providerKind": "opensubtitles", "kind": "opensubtitles", "featureYear": 2026, "releaseName": "The.Asylums.The.Odyssey.2026.1080p.WEB-DL"}
+        ok_spoof, _ = module.subs_candidate_identity_ok(spoof_cand, {"title": "The Odyssey", "year": 2026})
+        assert not ok_spoof
+
+        # 503 handling: transient short cooldown (default 600s) with bounded retries, not 1h challenge circuit.
+        class S503Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        s503_srv = SubServer(("127.0.0.1", 0), S503Handler)
+        s503_th = threading.Thread(target=s503_srv.serve_forever, daemon=True)
+        s503_th.start()
+        try:
+            p503 = {
+                "name": "s503", "enabled": True, "type": "api", "apiFlavor": "opensubtitles",
+                "baseUrl": f"http://127.0.0.1:{s503_srv.server_address[1]}", "allowPrivate": True,
+                "retries": 1, "rateLimitSeconds": 0, "transientCooldownSeconds": 600,
+                "auth": {"type": "api_key_header", "authHeader": "Api-Key", "apiKeyEnv": "S503_KEY"},
+            }
+            orig_sleep = module.time.sleep
+            module.time.sleep = lambda _s: None
+            try:
+                with patch.dict(os.environ, {"S503_KEY": "k"}):
+                    try:
+                        module.subs_http_request({"stateDir": str(subs_dir / "s503-state"), "subs": {"cooldownSeconds": 3600}}, "s503", p503, p503["baseUrl"] + "/subtitles", expected_json=True, persist=True)
+                        raise AssertionError("503 should raise after retries")
+                    except RuntimeError as exc:
+                        assert "503" in str(exc) and "冷却" in str(exc)
+            finally:
+                module.time.sleep = orig_sleep
+            st503 = json.loads((subs_dir / "s503-state" / "subs" / "provider-state.json").read_text())["s503"]
+            remain = float(st503.get("disabledUntilEpoch", 0)) - __import__("time").time()
+            assert 100 < remain <= 600 and "circuitReason" not in st503, (remain, st503)
+        finally:
+            s503_srv.shutdown()
+            s503_srv.server_close()
+
         doctor_payload = json.loads(run([
             sys.executable, str(SCRIPT), "doctor",
         ], env={k: v for k, v in env.items() if k != "MEDIA_DOWNLOADER_OFFLINE"}).stdout)
@@ -1907,7 +2035,7 @@ def assert_subs_contract(root: Path):
 
                 def patched_bg_get(self_h):
                     if self_h.path.startswith("/subtitles"):
-                        payload = {"data": [{"attributes": {"language": "zh-CN", "release": f"Candidate {i}", "files": [{"file_id": 100 + i, "file_name": f"c{i}.srt"}]}} for i in range(4)]}
+                        payload = {"data": [{"attributes": {"language": "zh-CN", "release": f"BgMovie.1080p.WEB-{i}", "files": [{"file_id": 100 + i, "file_name": f"c{i}.srt"}]}} for i in range(4)]}
                         raw_p = json.dumps(payload).encode()
                         self_h.send_response(200)
                         self_h.send_header("Content-Type", "application/json")
@@ -1976,7 +2104,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.5.4 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.5.5 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2461,7 +2589,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.5.4"
+            assert doctor_payload["version"] == "0.5.5"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -2599,7 +2727,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.5.4" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.5.5" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

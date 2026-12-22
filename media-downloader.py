@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.5.4"
+VERSION = "0.5.5"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -3770,7 +3770,7 @@ def command_repair(args) -> int:
 SUBS_PROVIDER_TYPES = {"local_dir", "local_cache", "api", "web_cookie", "web_mt"}
 SUBS_AUTH_TYPES = {"none", "api_key_header", "bearer_token", "token_param", "cookie_file"}
 SUBS_FORMATS = {"bilingual_ass", "zh_srt"}
-SUBS_CHALLENGE_CODES = {401, 402, 403, 429, 503}
+SUBS_CHALLENGE_CODES = {401, 402, 403, 429}
 SUBS_CHALLENGE_MARKERS = ("turnstile", "hcaptcha", "g-recaptcha", "recaptcha", "微信验证", "安全验证", "cf-chl-")
 SUBS_BITMAP_CODECS = {"hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub", "dvb_subtitle", "xsub", "ass_bitmap"}
 SUBS_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
@@ -3786,15 +3786,20 @@ SUBS_ZH_HK_HINTS = ("粤语", "粵語", "港式", "广东话", "廣東話", "can
 
 def subs_title_match_ratio(title: str, release_name: str) -> float:
     """Token overlap ratio between requested title and candidate release name."""
-    stop = {"the", "a", "an", "of", "and", "to", "in", "on", "for", "with", "2020", "2021", "2022", "2023", "2024", "2025", "2026"}
-    title_tokens = {t for t in re.findall(r"[a-z0-9]+", str(title or "").casefold()) if t not in stop and len(t) >= 2}
+    stop = {"the", "a", "an", "of", "and", "to", "in", "on", "for", "with", "2018", "2019", "2020", "2021", "2022", "2023", "2024", "2025", "2026"}
+    spaced_title = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(title or "")).casefold()
+    title_tokens = {t for t in re.findall(r"[a-z0-9]+", spaced_title) if t not in stop and len(t) >= 2}
     rel_tokens = set(re.findall(r"[a-z0-9]+", str(release_name or "").casefold()))
     if not title_tokens:
         # Non-Latin title (e.g. Chinese): check substring presence of CJK substring or allow all with lower confidence.
         clean_title = re.sub(r"\s+", "", str(title or ""))
         return 1.0 if clean_title and clean_title[:3] in release_name else 0.4
-    overlap = len(title_tokens & rel_tokens)
-    return overlap / len(title_tokens)
+    # Count each title token as matched if exact or contained in a longer release token (handles CamelCase joins like BgMovie).
+    matched_count = 0
+    for tt in title_tokens:
+        if tt in rel_tokens or (len(tt) >= 3 and any(tt in rt for rt in rel_tokens)):
+            matched_count += 1
+    return matched_count / len(title_tokens)
 SUBS_AD_PATTERNS = (
     re.compile(r"(?i)www\.[a-z0-9-]+\.(?:com|net|org|cc|me|io|tv)\b"),
     re.compile(r"(?:最新电影|蓝光电影|高清影视|字幕组官网|影视天堂|电影天堂)[^\n]{0,20}(?:下载|网址|www\.)"),
@@ -5134,7 +5139,21 @@ def subs_http_request(config: dict, name: str, provider: dict, url: str, *, meth
                 return payload, dict(response.headers.items()), status
         except urllib.error.HTTPError as exc:
             payload = exc.read(65536)
-            challenge = subs_detect_challenge(exc.code, exc.headers.get("Content-Type", "") if exc.headers else "", payload)
+            ctype_h = exc.headers.get("Content-Type", "") if exc.headers else ""
+            sample_low = payload[:8192].decode("utf-8", errors="ignore").casefold()
+            has_captcha_marker = any(m.casefold() in sample_low for m in SUBS_CHALLENGE_MARKERS)
+            # HTTP 503: transient overload/maintenance unless CAPTCHA/challenge markers present; backoff + short cooldown.
+            if exc.code == 503 and not has_captcha_marker:
+                if attempt < retries:
+                    time.sleep(min(5 * (3 ** attempt), 15))
+                    continue
+                cooldown_short = int(provider.get("transientCooldownSeconds", 600))
+                def mark_short_cooldown(record: dict, seconds: int = cooldown_short) -> None:
+                    record["disabledUntilEpoch"] = time.time() + max(60, seconds)
+                    record["lastTransientError"] = "http_503"
+                subs_update_provider_state(config, name, mark_short_cooldown, persist=persist)
+                raise RuntimeError(f"{name} 服务端暂时不可用 HTTP 503（已短退避重试，冷却 {cooldown_short}s）") from exc
+            challenge = subs_detect_challenge(exc.code, ctype_h, payload)
             if challenge:
                 raise SubsChallengeError(challenge) from exc
             if 500 <= exc.code < 600 and attempt < retries:
@@ -5573,10 +5592,18 @@ def subs_search_opensubtitles(config: dict, provider_name: str, provider: dict, 
         release_name = str(attrs.get("release") or (files[0] or {}).get("file_name", "") or "")
         language = str(attrs.get("language", "zh"))
         hearing_impaired = bool(attrs.get("hearing_impaired", False))
+        f_details = attrs.get("feature_details") if isinstance(attrs.get("feature_details"), dict) else {}
+        cand_tmdb = f_details.get("tmdb_id")
+        cand_imdb = f_details.get("imdb_id")
+        is_mt_flag = bool(attrs.get("machine_translated") or attrs.get("ai_translated"))
         results.append({
             "providerKind": "opensubtitles", "name": release_name or f"os-{file_id}", "releaseName": release_name,
-            "kind": "opensubtitles", "fileId": int(file_id), "language": language, "isMt": False,
+            "kind": "opensubtitles", "fileId": int(file_id), "language": language, "isMt": is_mt_flag,
             "hearingImpaired": hearing_impaired, "downloadCount": attrs.get("download_count") or 0,
+            "tmdbId": int(cand_tmdb) if str(cand_tmdb or "").isdigit() else None,
+            "imdbId": str(cand_imdb) if cand_imdb else None,
+            "featureTitle": str(f_details.get("title") or f_details.get("original_title") or ""),
+            "featureYear": int(f_details["year"]) if str(f_details.get("year") or "").isdigit() else None,
         })
     return results
 
@@ -6009,6 +6036,58 @@ def subs_select_provider_order(config: dict, media_type: str, providers_filter: 
     return [(name, provider) for _prio, name, provider in ordered]
 
 
+def subs_normalize_imdb(value) -> str:
+    s = str(value or "").strip().lower()
+    if not s:
+        return ""
+    return s if s.startswith("tt") else f"tt{s.zfill(7)}"
+
+
+def subs_candidate_identity_ok(item: dict, target: dict) -> tuple[bool, str]:
+    """Triple identity gate: TMDB/IMDb feature_details ID > release/year consistency."""
+    if item.get("kind") in {"file", "archive"} or not item.get("providerKind"):
+        return True, "local"
+    target_tmdb = target.get("tmdbId")
+    target_imdb = subs_normalize_imdb(target.get("imdbId"))
+    cand_tmdb = item.get("tmdbId")
+    cand_imdb = subs_normalize_imdb(item.get("imdbId"))
+
+    # 1. Hard ID mismatch rules (when candidate supplies an ID and it contradicts target -> reject).
+    if target_tmdb and cand_tmdb and int(target_tmdb) != int(cand_tmdb):
+        return False, f"tmdb_id_mismatch:{cand_tmdb}!= {target_tmdb}".replace(" ", "")
+    if target_imdb and cand_imdb and target_imdb != cand_imdb:
+        return False, f"imdb_id_mismatch:{cand_imdb}!={target_imdb}"
+    # If candidate explicitly supplies an ID for a different feature and target has none, check year/title.
+    year_target = target.get("year")
+    cand_year = item.get("featureYear")
+    if cand_year and year_target and abs(int(cand_year) - int(year_target)) > 1:
+        return False, f"feature_year_mismatch:{cand_year}!={year_target}"
+
+    # 2. If IDs match (TMDB or IMDb), trust the provider's feature binding.
+    if (target_tmdb and cand_tmdb and int(target_tmdb) == int(cand_tmdb)) or (target_imdb and cand_imdb and target_imdb == cand_imdb):
+        return True, "id_match"
+
+    # 3. Missing IDs on candidate: strict title/release check to avoid wrong-film subtitle (e.g. spoof film).
+    rel_name = item.get("releaseName") or item.get("name", "")
+    feat_title = item.get("featureTitle") or ""
+    probe_name = f"{feat_title} {rel_name}"
+    t_q = str(target.get("title") or "")
+    # Reject known spoof keywords unless explicitly targeted.
+    if re.search(r"asylums?", rel_name, re.I) and "asylum" not in t_q.casefold():
+        return False, "spoof_studio_keyword"
+    ratio = subs_title_match_ratio(t_q, probe_name)
+    if ratio == 0.0:
+        # Latin target title with zero overlap on non-ID-matched candidate -> do not spend quota.
+        if re.search(r"[A-Za-z]{3,}", t_q):
+            return False, "title_mismatch_no_id"
+    # Also require year alignment when we have target year and release contains a year.
+    if year_target:
+        rel_years = [int(y) for y in re.findall(r"\b(19\d{2}|20\d{2})\b", rel_name)]
+        if rel_years and all(abs(y - int(year_target)) > 1 for y in rel_years):
+            return False, "release_year_mismatch"
+    return True, "title_year_fallback"
+
+
 def subs_collect_candidates(
     config: dict, target: dict, staging: Path, *, providers_filter: list[str] | None, exclude: set[str],
     allow_mt: bool, offline: bool, max_candidates: int = 12, persist: bool = True,
@@ -6083,6 +6162,14 @@ def subs_collect_candidates(
                 attempts.append({"provider": provider_name, "status": "error", "reason": subs_redact_secrets(str(exc))[:200]})
                 continue
 
+        if not raw_candidates:
+            attempts.append({
+                "provider": provider_name, "status": "no_candidates",
+                "reason": "no_matching_candidate_from_source",
+                "query": str(target.get("title") or ""),
+            })
+            continue
+
         # Sort local archives by match score; fetch at most max_candidates per provider to bound cost.
         raw_candidates.sort(key=lambda item: -subs_release_match_score(target["features"], item.get("releaseName", ""))[0])
         if provider.get("apiFlavor") == "opensubtitles" or provider.get("type") == "api":
@@ -6110,19 +6197,24 @@ def subs_collect_candidates(
 
             def prefer_score(item: dict) -> int:
                 rel_lower = (item.get("releaseName") or item.get("name", "")).casefold()
-                return -sum(1 for tok in prefer_tokens if tok in rel_lower)
+                id_ok, _ = subs_candidate_identity_ok(item, target)
+                id_penalty = 0 if id_ok else 50
+                mt_penalty = 20 if item.get("isMt") else 0
+                return id_penalty + mt_penalty - sum(1 for tok in prefer_tokens if tok in rel_lower)
 
             raw_candidates.sort(key=prefer_score)
 
         if not persist:
             # DRY-RUN: NEVER call download endpoints (they consume quota). Report free search hits only.
             for item in raw_candidates[:max_candidates]:
+                id_ok, id_reason = subs_candidate_identity_ok(item, target)
                 ratio = subs_title_match_ratio(target["title"], item.get("releaseName") or item.get("name", "")) if ptype != "local_dir" and ptype != "local_cache" else 1.0
                 attempts.append({
                     "provider": provider_name, "source": item.get("releaseName") or item.get("name"),
                     "status": "search_hit_dry_run", "language": item.get("language"),
                     "hearingImpaired": item.get("hearingImpaired", False), "isMt": bool(item.get("isMt")),
                     "titleMatchRatio": round(ratio, 2), "titleMismatch": ratio < 0.5,
+                    "identityOk": id_ok, "identityReason": id_reason,
                 })
             continue
 
@@ -6133,6 +6225,10 @@ def subs_collect_candidates(
         challenge_hit = False
         downloads_this_provider = 0
         for item in raw_candidates[:max_candidates]:
+            id_ok, id_reason = subs_candidate_identity_ok(item, target)
+            if not id_ok:
+                attempts.append({"provider": provider_name, "source": item.get("releaseName") or item.get("name"), "status": "skipped_identity_mismatch", "reason": id_reason})
+                continue
             if item.get("kind") not in {"file", "archive"} and downloads_this_provider >= max_downloads_this_run:
                 attempts.append({"provider": provider_name, "status": "budget_guard_stop", "reason": f"max_downloads_per_run={max_downloads_this_run}"})
                 break
@@ -6313,6 +6409,40 @@ def subs_install_outputs(
     return [dest for dest, _data, _action in plans], mode, record
 
 
+def subs_read_adjacent_nfo(video_path: Path) -> dict:
+    candidates = [video_path.with_suffix(".nfo"), video_path.parent / "movie.nfo"]
+    for nfo_path in candidates:
+        try:
+            if not nfo_path.is_file() or nfo_path.is_symlink() or not contains_path(video_path.parent.resolve(), nfo_path.resolve()):
+                continue
+            root = ET.parse(nfo_path).getroot()
+        except (OSError, ET.ParseError):
+            continue
+        result: dict = {}
+        title = root.findtext("title")
+        original = root.findtext("originaltitle")
+        year_text = root.findtext("year")
+        if title:
+            result["title"] = title.strip()
+        if original:
+            result["originalTitle"] = original.strip()
+        if year_text and str(year_text).strip()[:4].isdigit():
+            result["year"] = int(str(year_text).strip()[:4])
+        for u in root.findall("uniqueid"):
+            utype = str(u.attrib.get("type", "")).casefold()
+            uval = (u.text or "").strip()
+            if utype == "tmdb" and uval.isdigit():
+                result["tmdbId"] = int(uval)
+            elif utype == "imdb" and uval.startswith("tt"):
+                result["imdbId"] = uval
+        legacy_id = (root.findtext("id") or "").strip()
+        if legacy_id and "imdbId" not in result and legacy_id.startswith("tt"):
+            result["imdbId"] = legacy_id
+        if result:
+            return result
+    return {}
+
+
 def subs_process_video(
     config: dict, video_path: Path, *, target_video: Path | None = None, media_type: str | None = None,
     season: int | None = None, episode: int | None = None, default_season: int = 1, episode_offset: int = 0,
@@ -6355,15 +6485,30 @@ def subs_process_video(
         prior_manifest = subs_manifest_read(config).get(str(resolved_video.resolve())) or {}
         prior_is_mt = prior_manifest.get("machineTranslated") is True
         inventory = subs_inventory_cached(config, resolved_video)
+        # Also fold in sidecars already sitting beside the final delivered video (if different directory from source).
+        if Path(target_video).resolve().parent != resolved_video.parent and Path(target_video).is_file():
+            target_inv = subs_inventory_cached(config, Path(target_video))
+            known_sidecars = {item["path"] for item in inventory.get("externalSubtitleFiles", [])}
+            for item in target_inv.get("externalSubtitleFiles", []):
+                if item["path"] not in known_sidecars:
+                    inventory["externalSubtitleFiles"].append(item)
         decision = subs_existing_decision(config, resolved_video, inventory, settings, work_for_cues, output_video=target_video)
-        title = (metadata or {}).get("title") or resolved_video.stem
-        ids = (metadata or {}).get("ids") or {}
+        meta_dict = metadata or {}
+        # Also read adjacent movie.nfo / episode .nfo when metadata lacks originalTitle or IDs (helpful for post-archive hooks).
+        nfo_meta = subs_read_adjacent_nfo(Path(target_video)) if Path(target_video).is_file() else {}
+        title_display = meta_dict.get("title") or nfo_meta.get("title") or resolved_video.stem
+        title_query = meta_dict.get("originalTitle") or nfo_meta.get("originalTitle") or title_display
+        year_value = meta_dict.get("year") or nfo_meta.get("year")
+        ids = meta_dict.get("ids") or {}
         tmdb_id = ids.get("tmdb")
         imdb_id = ids.get("imdb")
-        if tmdb_id is None and (metadata or {}).get("id") and isinstance(metadata, dict) and metadata.get("source") == "tmdb":
-            tmdb_id = metadata.get("id")
+        if not tmdb_id:
+            tmdb_id = meta_dict.get("tmdbId") or nfo_meta.get("tmdbId")
+        if not imdb_id:
+            imdb_id = meta_dict.get("imdbId") or nfo_meta.get("imdbId")
         target = {
-            "videoPath": resolved_video, "releaseTag": resolved_video.name, "title": title,
+            "videoPath": resolved_video, "releaseTag": resolved_video.name, "title": str(title_query),
+            "displayTitle": str(title_display), "year": int(year_value) if str(year_value or "").isdigit() else year_value,
             "mediaType": media_type, "season": season_value, "episode": episode_value,
             "tmdbId": tmdb_id, "imdbId": imdb_id, "features": subs_release_features(resolved_video.name),
             "decision": decision,
@@ -6487,10 +6632,10 @@ def subs_process_video(
 
         # No accepted candidate (or skipped due to noClobber on existing non-MT).
         manual_entry = {
-            "title": title, "season": season_value, "episode": episode_value,
+            "title": title_display, "season": season_value, "episode": episode_value,
             "releaseTag": resolved_video.name, "tmdbId": tmdb_id, "imdbId": imdb_id,
             "reasons": [a for a in attempts if a.get("status") in {"rejected", "circuit_break", "error", "skipped"}][-20:],
-            "searchQuery": " ".join(part for part in (title, f"S{season_value:02d}E{episode_value:02d}" if media_type == "tv" else str((metadata or {}).get("year") or ""), "字幕") if part),
+            "searchQuery": " ".join(part for part in (title_query, f"S{season_value:02d}E{episode_value:02d}" if media_type == "tv" else str(target.get("year") or ""), "字幕") if part),
             "dropInDir": str(subs_drop_in_dir(config, settings)),
         }
         reason_codes = ",".join(sorted({str(item.get("status")) for item in attempts if item.get("status") != "candidate_ok"})) or "no_provider_result"
@@ -6625,7 +6770,7 @@ def command_subs(args) -> int:
     return 0
 
 
-def subs_pipeline_hook(ctx: dict, plans: list[dict], args) -> None:
+def subs_pipeline_hook(ctx: dict, plans: list[dict], args, *, delivered: bool = False, archived_list: list[str] | None = None) -> None:
     settings = subs_settings(ctx["config"])
     explicit_flag = bool(getattr(args, "sub_auto", False))
     auto_enabled = bool(settings.get("autoAfterProcess", False) and settings.get("enabled", False))
@@ -6645,12 +6790,19 @@ def subs_pipeline_hook(ctx: dict, plans: list[dict], args) -> None:
         output = plan.get("output")
         if not output:
             continue
+        target_video_path = Path(output)
+        if delivered and archived_list is not None:
+            rel_out = Path(plan["relative"])
+            for archived_item in archived_list:
+                candidate_p = Path(archived_item)
+                if candidate_p.suffix.lower() in VIDEO_EXTS and (candidate_p.name == rel_out.name or str(candidate_p).endswith(str(rel_out))):
+                    target_video_path = candidate_p
+                    break
         if not online_allowed and not providers_filter:
-            # Still run local cache/drop-in matching with offline=True (never touches online providers).
             pass
         try:
             result = subs_process_video(
-                ctx["config"], Path(plan["source"]), target_video=Path(output),
+                ctx["config"], Path(plan["source"]), target_video=target_video_path,
                 media_type=ctx["mediaType"], season=plan.get("season"), episode=plan.get("episode"),
                 metadata=ctx.get("metadata") or {},
                 providers_filter=providers_filter, exclude=exclude,
@@ -6663,10 +6815,14 @@ def subs_pipeline_hook(ctx: dict, plans: list[dict], args) -> None:
                 "source": Path(plan["source"]).name,
                 "action": result.get("action"),
                 "provider": result.get("provider"),
-                "reason": result.get("reason") or result.get("manualRequiredReason") or result.get("conflict"),
+                "reason": result.get("reason") or result.get("skipReason") or result.get("manualRequiredReason") or result.get("conflict") or "completed",
+                "targetVideo": str(target_video_path),
                 "mode": "online" if online_allowed else "local_only",
             })
-            log(ctx, f"字幕处理[{ '联网' if online_allowed else '仅本地缓存' }]: {Path(plan['source']).name} -> {result.get('action')} ({result.get('provider') or result.get('reason') or ''})")
+            detail_reason = result.get("reason") or result.get("skipReason") or result.get("manualRequiredReason") or result.get("conflict") or ""
+            provider_label = result.get("provider") or ""
+            log_tail = f"{provider_label} {detail_reason}".strip() or str(result.get("action") or "done")
+            log(ctx, f"字幕处理[{'联网' if online_allowed else '仅本地缓存'}]: {target_video_path.name} -> {result.get('action')} ({log_tail})")
         except Exception as exc:
             if strict:
                 raise
@@ -7045,8 +7201,6 @@ def pipeline(args) -> int:
                 audioTrackMode="unchanged" if args.copy_original else ("selected" if selected_audio is not None else "all"),
             )
             (organize if args.copy_original else transcode)(ctx, plans)
-            if bool(getattr(args, "sub_auto", False)) or subs_settings(config).get("autoAfterProcess", False):
-                subs_pipeline_hook(ctx, plans, args)
             status_update(ctx["id"], phase="metadata", currentOperation="metadata", currentFile="")
             write_nfo(ctx, plans)
             write_artwork(ctx, plans)
@@ -7064,6 +7218,9 @@ def pipeline(args) -> int:
             else:
                 status_update(ctx["id"], phase="archiving", currentOperation="archiving")
                 archived = archive(ctx)
+            # Subtitle hook runs AFTER video archive/delivery so media lands first; subtitles are placed beside the final delivered video.
+            if bool(getattr(args, "sub_auto", False)) or subs_settings(config).get("autoAfterProcess", False):
+                subs_pipeline_hook(ctx, plans, args, delivered=True, archived_list=archived)
             status_update(
                 ctx["id"],
                 subtitleSidecars=[path for path in archived if Path(path).suffix.lower() in SUBTITLE_EXTS],
