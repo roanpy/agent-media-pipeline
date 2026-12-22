@@ -7087,7 +7087,7 @@ def subs_process_video(
         }
         reason_codes = ",".join(sorted({str(item.get("status")) for item in attempts if item.get("status") != "candidate_ok"})) or "no_provider_result"
         needs_manual = not existing_primary.exists()
-        has_dry_hits = dry_run and any(item.get("status") == "search_hit_dry_run" and not item.get("titleMismatch") for item in attempts)
+        has_dry_hits = dry_run and any(item.get("status") == "search_hit_dry_run" and not item.get("titleMismatch") and item.get("identityOk", True) and not item.get("isMt") for item in attempts)
         if has_dry_hits:
             base_record["action"] = "dry_run"
             base_record["plannedAction"] = "download_candidate"
