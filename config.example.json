@@ -297,6 +297,7 @@
       "apiKeyEnv": "LLM_API_KEY",
       "model": "",
       "apiKeyFile": ""
-    }
+    },
+    "ocrOnMissingSoftSubs": false
   }
 }

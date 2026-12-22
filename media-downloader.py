@@ -3830,7 +3830,7 @@ def default_subs_config() -> dict:
         "maxEndDeltaSeconds": 90.0,
         "correlationMin": 0.35,
         "ocrMode": "auto",
-        "ocrOnMissingSoftSubs": True,
+        "ocrOnMissingSoftSubs": False,
         "assumeHardSubWhenOcrUnavailable": False,
         "retries": 2,
         "cooldownSeconds": 3600,
@@ -6233,24 +6233,27 @@ def subs_hard_sub_check(config: dict, video_path: Path, duration: float, setting
     sample_dir = Path(tempfile.mkdtemp(prefix="subs-ocr-", dir=staging))
     frame_count = int(settings.get("ocrFrames", 12))
     frame_count = max(10, min(15, frame_count))
-    hits = 0
-    for index in range(frame_count):
-        # Sample between 10% and 88% of duration (bottom 20% region).
-        timestamp = max(1.0, duration * (0.10 + 0.78 * index / max(1, frame_count - 1)))
-        image_path = sample_dir / f"frame-{index:02d}.png"
-        cmd = [
-            ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{timestamp:.3f}",
-            "-i", str(video_path), "-frames:v", "1", "-vf", "crop=iw:ih*0.2:0:ih*0.8", "-y", str(image_path),
-        ]
-        result = subprocess.run(cmd, capture_output=True, timeout=30, check=False)
-        if result.returncode != 0 or not image_path.is_file():
-            continue
-        ocr = subprocess.run([binary, str(image_path), "stdout", "-l", "chi_sim+eng", "--psm", "6"], capture_output=True, text=True, timeout=30, check=False)
-        if ocr.returncode == 0 and SUBS_CJK_RE.search(ocr.stdout or ""):
-            hits += 1
+    frame_count = max(4, min(12, int(settings.get("ocrSampleTiles", 6))))
+    interval = max(5.0, duration / (frame_count + 1))
+    # One ffmpeg pass tiling bottom-20% crops into a single sheet, then ONE tesseract call (avoids N subprocess startups).
+    sheet_path = sample_dir / "sheet.png"
+    vf = f"select='not(mod(n\,{max(1, int(23.976 * interval))}))',crop=iw:ih*0.2:0:ih*0.8,scale=640:-1,tile=1x{frame_count}"
+    cmd = [
+        ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-i", str(video_path), "-vf", vf, "-frames:v", "1", "-vsync", "vfr", "-y", str(sheet_path),
+    ]
+    cjk_chars = 0
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=45, check=False)
+        if result.returncode == 0 and sheet_path.is_file():
+            ocr = subprocess.run([binary, str(sheet_path), "stdout", "-l", "chi_sim+eng", "--psm", "6"], capture_output=True, text=True, timeout=45, check=False)
+            if ocr.returncode == 0:
+                cjk_chars = len(SUBS_CJK_RE.findall(ocr.stdout or ""))
+    except subprocess.TimeoutExpired:
+        cjk_chars = 0
     shutil.rmtree(sample_dir, ignore_errors=True)
-    detected = hits >= max(3, frame_count // 3)
-    return {"hardSubCheck": "ok", "hardSubDetected": detected, "hardSubHits": hits}
+    detected = cjk_chars >= 8
+    return {"hardSubCheck": "ok", "hardSubDetected": detected, "hardSubCjkChars": cjk_chars}
 
 
 def subs_prepare_cue_set(

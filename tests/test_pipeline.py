@@ -1677,7 +1677,7 @@ def assert_subs_contract(root: Path):
         ocr_env = {**{k: v for k, v in subs_env.items() if k != "MEDIA_DOWNLOADER_OFFLINE"}, "PATH": f"{stub_bin_dir}:{subs_env.get('PATH', '')}"}
         # Provide MT-enabled provider (even offline unreachable) so hard-sub OCR gate runs before MT.
         ocr_cfg = dict(cfg_mt)
-        ocr_cfg["subs"] = {**cfg_mt["subs"], "allowMt": True, "ocrMode": "auto", "dropInDir": str(subs_dir / "empty-drop")}
+        ocr_cfg["subs"] = {**cfg_mt["subs"], "allowMt": True, "ocrMode": "auto", "ocrOnMissingSoftSubs": True, "dropInDir": str(subs_dir / "empty-drop")}
         (subs_dir / "empty-drop").mkdir()
         ocr_cfg_path = write_config(subs_dir / "config-ocr.json", ocr_cfg)
         ocr_env["MEDIA_DOWNLOADER_CONFIG"] = str(ocr_cfg_path)
