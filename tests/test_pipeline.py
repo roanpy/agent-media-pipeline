@@ -2058,6 +2058,37 @@ def assert_subs_contract(root: Path):
         for _pn, _ps in subs_check_item["providersState"].items():
             assert {"dailyDownloadCount", "attemptFailures", "lastServerRemaining"}.issubset(_ps.keys()), _ps
 
+        # Final write-path sanitation for NON-import paths (direct render_formats call):
+        dirty_best = {
+            "name": "dirty", "isMt": False, "cues": [
+                {"start": 1.0, "end": 2.0, "text": "{\an8}<b>粗体测试</b>中文对白第一行"},
+                {"start": 3.0, "end": 4.0, "text": "{\fs90}大字体中文对白第二行内容"},
+                {"start": 5.0, "end": 6.0, "text": "普通中文对白第三行内容测试"},
+            ], "referenceCues": None, "quality": {}, "timeline": {},
+        }
+        rendered_ass_list = module.subs_render_formats(dirty_best, module.default_subs_config())
+        clean_ass_text = rendered_ass_list[0][2]
+        assert "<b>" not in clean_ass_text and "an8" not in clean_ass_text and "fs90" not in clean_ass_text
+        assert r"{\b1}粗体测试{\b0}" in clean_ass_text
+
+        # Cross-invocation / same stateDir quota consistency:
+        state_cfg_persist = {"stateDir": str(subs_dir / "cross-state")}
+        module.subs_update_provider_state(state_cfg_persist, "p1", lambda r: r.update({"dailyDownloadCount": int(r.get("dailyDownloadCount", 0)) + 1}), persist=True)
+        module.subs_update_provider_state(state_cfg_persist, "p1", lambda r: r.update({"dailyDownloadCount": int(r.get("dailyDownloadCount", 0)) + 1}), persist=True)
+        st_persisted = json.loads((subs_dir / "cross-state" / "subs" / "provider-state.json").read_text())["p1"]
+        assert int(st_persisted["dailyDownloadCount"]) == 2
+
+        # Automatic provider MT flag propagation: provider type web_mt with allow_mt=True yields machineTranslated=True.
+        # Unit-check subs_prepare_cue_set with is_mt=True from auto provider:
+        fake_settings = module.default_subs_config()
+        fake_dec = {"referenceCues": [], "getReferenceCues": lambda: [], "duration": 10.0}
+        raw_mt_srt = ("1\n00:00:00,200 --> 00:00:02,000\n机翻第一句字幕测试内容\n\n2\n00:00:02,100 --> 00:00:05,000\n机翻第二句字幕测试内容\n\n3\n00:00:05,100 --> 00:00:09,600\n机翻第三句字幕完成收尾内容\n").encode()
+        prep_mt = module.subs_prepare_cue_set("Test.srt", raw_mt_srt, "srt", True, "mt_auto", {"videoPath": Path("/tmp/Test.mkv"), "releaseTag": "Test.mkv", "title": "Test", "mediaType": "movie", "features": module.subs_release_features("Test.mkv")}, fake_dec, fake_settings, root)
+        assert prep_mt["ok"] and prep_mt["machineTranslated"] is True
+
+        # sweep report summaryText exists
+        assert "summaryText" in rep_res["report"] and "字幕巡检" in rep_res["report"]["summaryText"]
+
         # SubDL native adapter test (stubbed): verifies api_key, relative URL prefixing with dl host, language CN->zh-CN, IMDb param, ai flag.
         subdl_seen = []
 
@@ -2477,7 +2508,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.6.2 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.6.3 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2962,7 +2993,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.6.2"
+            assert doctor_payload["version"] == "0.6.3"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -3100,7 +3131,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.6.2" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.6.3" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

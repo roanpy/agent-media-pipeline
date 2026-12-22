@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -3830,6 +3830,7 @@ def default_subs_config() -> dict:
         "maxEndDeltaSeconds": 90.0,
         "correlationMin": 0.35,
         "ocrMode": "auto",
+        "ocrOnMissingSoftSubs": True,
         "assumeHardSubWhenOcrUnavailable": False,
         "retries": 2,
         "cooldownSeconds": 3600,
@@ -5705,7 +5706,33 @@ def subs_download_opensubtitles(config: dict, provider_name: str, provider: dict
     subs_update_provider_state(config, provider_name, record_success_download, persist=persist)
     raw, _headers, _status = subs_http_request(config, provider_name, provider, link, persist=persist)
     ext = Path(file_name).suffix.lower().lstrip(".") or "srt"
+    if server_remaining is None:
+        # Server omitted remaining in JSON: query the free /infos/user endpoint once (does not consume download quota).
+        subs_refresh_opensubtitles_remaining(config, provider_name, provider, persist=persist)
     return Path(file_name).name, raw, ext
+
+
+def subs_refresh_opensubtitles_remaining(config: dict, provider_name: str, provider: dict, *, persist: bool = True) -> int | None:
+    base_url = str(provider.get("baseUrl") or "").rstrip("/")
+    if not base_url:
+        return None
+    try:
+        payload, headers, _st = subs_http_request(config, provider_name, provider, f"{base_url}/infos/user", expected_json=True, persist=persist, is_download=False)
+        obj = json.loads(payload.decode("utf-8"))
+        data = obj.get("data") if isinstance(obj, dict) else None
+        rem = (data or {}).get("remaining") if isinstance(data, dict) else None
+        hdr_rem = headers.get("X-RateLimit-Remaining") or headers.get("X-Quota-Remaining")
+        chosen_rem = int(rem) if str(rem or "").isdigit() else (int(hdr_rem) if str(hdr_rem or "").isdigit() else None)
+        if chosen_rem is not None:
+            def apply_rem(record: dict) -> None:
+                record["lastServerRemaining"] = chosen_rem
+                if provider.get("dailyBudget"):
+                    budget = int(provider["dailyBudget"])
+                    record["dailyDownloadCount"] = max(0, budget - chosen_rem)
+            subs_update_provider_state(config, provider_name, apply_rem, persist=persist)
+        return chosen_rem
+    except (RuntimeError, ValueError, OSError):
+        return None
 
 
 def subs_render_template_value(template, target: dict, extra: dict | None = None):
@@ -6648,14 +6675,21 @@ def subs_render_formats(best: dict, settings: dict) -> list[tuple[str, str, str]
     primary_tag = subs_language_tag(settings, is_tw=bool(best.get("variant") == "zh-TW"))
     title = f"{best['name']} [MT]" if best["isMt"] else best["name"]
     play_res = (int(settings.get("playResX", 1920)), int(settings.get("playResY", 1080)))
+    # Final sanitation right before rendering/writing so EVERY install path (download, cache, import) is clean.
+    sanitized_cues = [
+        {"start": c["start"], "end": c["end"], "text": subs_sanitize_cue_text(c["text"])}
+        for c in best["cues"]
+        if subs_sanitize_cue_text(c["text"])
+    ]
+    best_clean = dict(best, cues=sanitized_cues)
     for fmt in formats:
         if fmt == "bilingual_ass":
-            cues = subs_build_bilingual_cues(best["cues"], best.get("referenceCues"))
+            cues = subs_build_bilingual_cues(best_clean["cues"], best.get("referenceCues"))
             text = subs_render_ass(cues, settings, title, play_res)
             rendered.append(("ass", primary_tag, text))
         elif fmt == "zh_srt":
             zh_only = []
-            for cue in best["cues"]:
+            for cue in best_clean["cues"]:
                 lines = [subs_strip_ass_tags(line) for line in str(cue["text"]).replace("\\N", "\n").splitlines() if subs_is_cjk_visual_line(line)]
                 if lines:
                     zh_only.append({"start": cue["start"], "end": cue["end"], "text": "\n".join(lines)})
@@ -6919,6 +6953,25 @@ def subs_process_video(
         hard_info = {"hardSubCheck": "skipped", "hardSubDetected": False}
         attempts: list[dict] = []
         candidates: list[dict] = []
+        # Pre-download hard-sub OCR check (when soft subs absent and we are about to spend online quota):
+        # avoids downloading redundant soft subs for videos that already have burned-in subtitles.
+        if (need_remote and not (import_files or import_urls)
+            and not decision["completeSimplified"] and not decision["completeTw"]
+            and settings.get("ocrOnMissingSoftSubs", True)
+            and settings.get("ocrMode", "auto") != "off"
+            and not offline):
+            hard_info = subs_hard_sub_check(config, resolved_video, decision["duration"], settings, staging, should_try=True)
+            if hard_info["hardSubDetected"] and not force_subs:
+                base_record.update({"action": "dry_run" if dry_run else "skipped_existing", "plannedAction": "skipped_existing", "skipReason": "hard_subtitle_detected", **hard_info})
+                if not dry_run:
+                    subs_manifest_upsert(config, resolved_video, base_record)
+                    subs_manual_upsert(config, resolved_video, None)
+                return base_record
+            if hard_info.get("assumeHardSub") and not force_subs:
+                base_record.update({"action": "dry_run" if dry_run else "skipped_existing", "plannedAction": "skipped_existing", "skipReason": "assumed_hard_sub_per_config", **hard_info})
+                if not dry_run:
+                    subs_manifest_upsert(config, resolved_video, base_record)
+                return base_record
         also_cues: list[dict] = []
         if also_files:
             for af_path_str in also_files:
@@ -7265,6 +7318,11 @@ def command_subs(args) -> int:
             "mtShareOfInstalled": round(mt_installed / installed_total, 4) if installed_total else 0.0,
             "sourceHitRate": {prov: round(cnt / len(results), 4) for prov, cnt in by_provider.items() if prov not in {"none", "existing"}} if results else {},
             "missingCount": len(missing_list), "missingList": missing_list,
+            "summaryText": (
+                f"字幕巡检 {len(results)} 部：跳过已有 {by_action.get('skipped_existing', 0)}，"
+                f"新装/升级 {by_action.get('installed', 0) + by_action.get('upgraded_from_mt', 0)}，"
+                f"待补 {len(missing_list)} 部（机翻占比 {round(mt_installed / installed_total * 100, 1) if installed_total else 0}%）"
+            ),
         }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
