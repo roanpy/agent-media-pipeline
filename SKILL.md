@@ -171,6 +171,20 @@ chmod 600 /private/tmp/source-url
 
 Archive performs a complete conflict preflight before copying and rejects an output that contains only sidecars without a video. `--merge` applies to TV only: existing different images (`poster`, `fanart`, `banner`, `clearlogo`, episode thumbnails, season posters) and the root `tvshow.nfo` are logged and kept, wherever they sit inside the show folder. It never weakens no-clobber protection for episode media, subtitles, or episode NFO. `stop` waits for the owned task and downloader/transcoder process group to exit.
 
+## Subtitle fallback & agent web search
+
+OpenSubtitles is only ONE optional subtitle provider. Never stop after it fails:
+
+1. **Automatic provider chain**: `subs` tries every enabled provider in `subs.providers` by `priority` (local cache / `dropInDir`, custom `api` endpoints, ASSRT, OpenSubtitles, etc.). HTTP 503 / quota exhaustion on OpenSubtitles only cools down that provider (`transientCooldownSeconds`, default 600s); remaining providers keep running in the same command. Never enable `--allow-mt` unless the user explicitly accepts machine translation.
+2. **Agent web-search fallback (zero API quota)**: when `subs` returns `action: "manual_required"` (provider down like 503, or no match), read `agentFallback` from the result (`queryTitle`, `year`, `releaseTag`, `keywords`, `avoidKeywords`). You (the external agent) can then search the public web / subtitle websites yourself for a matching Chinese subtitle for that exact release. Never bypass CAPTCHAs, logins, or paywalls on any website you visit.
+3. **Import agent-found subtitles safely**: download the `.srt`/`.ass`/`.vtt` or `.zip`/`.rar`/`.7z` archive to a temp folder, then run:
+   ```bash
+   ./run.sh subs "The Odyssey" "/path/to/video.mkv" --type movie --import-file /tmp/downloaded-subtitle.zip
+   # Or from a direct public subtitle file URL:
+   ./run.sh subs "The Odyssey" "/path/to/video.mkv" --type movie --import-url "https://example.com/sub.srt"
+   ```
+   `--import-file` / `--import-url` skip all online providers, consume **zero OpenSubtitles quota**, and run the full pipeline safety gates: archive traversal checks, `.txt`/ad removal, encoding detection (Big5/GB18030/UTF-8 → UTF-8), `zh-TW` conversion via opencc, CJK ratio, coverage, end-time and timeline checks, standard `<VideoStem>.zh.ass` naming, and `noClobber` protection. Only after quality gates pass does the subtitle install beside the video and clear `manual_required`.
+
 ## Source behavior
 
 - `auto` selects local for regular local files/directories, aria2 for magnet/`.torrent`/clear direct-media URLs, and yt-dlp for other HTTP(S) pages.

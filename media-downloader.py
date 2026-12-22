@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.5.5"
+VERSION = "0.5.6"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -5144,15 +5144,25 @@ def subs_http_request(config: dict, name: str, provider: dict, url: str, *, meth
             has_captcha_marker = any(m.casefold() in sample_low for m in SUBS_CHALLENGE_MARKERS)
             # HTTP 503: transient overload/maintenance unless CAPTCHA/challenge markers present; backoff + short cooldown.
             if exc.code == 503 and not has_captcha_marker:
-                if attempt < retries:
+                detail_hint = ""
+                try:
+                    parsed_err = json.loads(payload.decode("utf-8", errors="ignore"))
+                    if isinstance(parsed_err, dict):
+                        detail_hint = str(parsed_err.get("message") or parsed_err.get("errors") or parsed_err.get("error") or "")[:200]
+                except (json.JSONDecodeError, ValueError):
+                    detail_hint = ""
+                detail_hint = subs_redact_secrets(detail_hint, secrets)
+                vip_only = any(token in detail_hint.casefold() for token in ("vip", "premium", "subscription"))
+                if not vip_only and attempt < retries:
                     time.sleep(min(5 * (3 ** attempt), 15))
                     continue
-                cooldown_short = int(provider.get("transientCooldownSeconds", 600))
+                cooldown_short = int(provider.get("transientCooldownSeconds", 1800 if vip_only else 600))
                 def mark_short_cooldown(record: dict, seconds: int = cooldown_short) -> None:
                     record["disabledUntilEpoch"] = time.time() + max(60, seconds)
                     record["lastTransientError"] = "http_503"
                 subs_update_provider_state(config, name, mark_short_cooldown, persist=persist)
-                raise RuntimeError(f"{name} 服务端暂时不可用 HTTP 503（已短退避重试，冷却 {cooldown_short}s）") from exc
+                msg_extra = f"；{detail_hint}" if detail_hint else ""
+                raise RuntimeError(f"{name} 下载/请求接口返回 HTTP 503（冷却 {cooldown_short}s{msg_extra}）") from exc
             challenge = subs_detect_challenge(exc.code, ctype_h, payload)
             if challenge:
                 raise SubsChallengeError(challenge) from exc
@@ -6450,6 +6460,7 @@ def subs_process_video(
     allow_mt_override: bool | None = None, allow_upgrade_override: bool | None = None,
     force_subs: bool = False, dry_run: bool = False, offline: bool = False,
     prefer_release: str | None = None, reject_release: str | None = None,
+    import_files: list[str] | None = None, import_urls: list[str] | None = None,
 ) -> dict:
     settings = subs_settings(config)
     if not dry_run:
@@ -6541,7 +6552,51 @@ def subs_process_video(
         hard_info = {"hardSubCheck": "skipped", "hardSubDetected": False}
         attempts: list[dict] = []
         candidates: list[dict] = []
-        if need_remote:
+        has_import = bool(import_files or import_urls)
+        if has_import:
+            for raw_f in import_files or []:
+                fpath = Path(raw_f).expanduser().resolve()
+                try:
+                    if fpath.is_dir() and not fpath.is_symlink():
+                        for child in sorted(fpath.iterdir()):
+                            if child.is_file() and child.suffix.lower() in {".srt", ".ass", ".ssa", ".vtt", ".zip", ".rar", ".7z"}:
+                                blobs = subs_extract_payload(child.read_bytes(), child.suffix.lower().lstrip("."), staging)
+                                for fn, blob in blobs:
+                                    prep = subs_prepare_cue_set(fn, blob, Path(fn).suffix.lower().lstrip(".") or "srt", False, "import_file", target, decision, settings, staging)
+                                    if prep["ok"]:
+                                        candidates.append(prep)
+                                        attempts.append({"provider": "import_file", "source": fn, "status": "candidate_ok"})
+                                    else:
+                                        attempts.append({"provider": "import_file", "source": fn, "status": "rejected", "reason": prep["reason"]})
+                        continue
+                    if not fpath.is_file() or fpath.is_symlink():
+                        raise RuntimeError(f"导入字幕文件不存在或不是普通文件: {fpath.name}")
+                    raw_bytes = fpath.read_bytes()
+                    blobs = subs_extract_payload(raw_bytes, fpath.suffix.lower().lstrip("."), staging)
+                    for fn, blob in blobs:
+                        prep = subs_prepare_cue_set(fn, blob, Path(fn).suffix.lower().lstrip(".") or "srt", False, "import_file", target, decision, settings, staging)
+                        if prep["ok"]:
+                            candidates.append(prep)
+                            attempts.append({"provider": "import_file", "source": fn, "status": "candidate_ok"})
+                        else:
+                            attempts.append({"provider": "import_file", "source": fn, "status": "rejected", "reason": prep["reason"]})
+                except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+                    attempts.append({"provider": "import_file", "source": str(raw_f)[:120], "status": "error", "reason": str(exc)[:200]})
+            for raw_u in import_urls or []:
+                try:
+                    validate_source(str(raw_u), allow_local=False)
+                    pseudo = {"kind": "download_url", "downloadUrl": str(raw_u), "name": "import_url", "isMt": False}
+                    blobs = subs_fetch_candidate_material(config, "import_url", {"name": "import_url", "allowPrivate": False, "rateLimitSeconds": 0, "retries": 1, "auth": {"type": "none"}}, pseudo, staging, target, persist=not dry_run)
+                    for fn, blob, ext, _m in blobs:
+                        prep = subs_prepare_cue_set(fn, blob, ext, False, "import_url", target, decision, settings, staging)
+                        if prep["ok"]:
+                            candidates.append(prep)
+                            attempts.append({"provider": "import_url", "source": redacted_source(str(raw_u)), "status": "candidate_ok"})
+                        else:
+                            attempts.append({"provider": "import_url", "source": redacted_source(str(raw_u)), "status": "rejected", "reason": prep["reason"]})
+                except (RuntimeError, OSError) as exc:
+                    attempts.append({"provider": "import_url", "source": redacted_source(str(raw_u)), "status": "error", "reason": str(exc)[:200]})
+        elif need_remote:
             candidates, attempts = subs_collect_candidates(
                 config, target, staging, providers_filter=providers_filter, exclude=exclude or set(),
                 allow_mt=allow_mt, offline=offline, persist=not dry_run,
@@ -6656,6 +6711,22 @@ def subs_process_video(
         if needs_manual:
             base_record["manualRequiredReason"] = reason_codes
             base_record["manualRequired"] = manual_entry
+            base_record["agentFallback"] = {
+                "instruction": "Providers failed or returned no candidate. Agent may search the public web for matching subtitles using originalTitle + Release Tag, download a .srt/.ass/.zip to a temp folder, and import via: ./run.sh subs '<Title>' '<VideoPath>' --import-file <downloaded-file>. Import runs the same quality, encoding, and timeline checks and uses zero OpenSubtitles API quota.",
+                "queryTitle": title_query,
+                "displayTitle": title_display,
+                "year": target.get("year"),
+                "releaseTag": resolved_video.name,
+                "tmdbId": tmdb_id,
+                "imdbId": imdb_id,
+                "keywords": [
+                    f"{title_query} {target.get('year') or ''} {resolved_video.stem} 字幕".strip(),
+                    f"{title_query} subtitles srt ass {Path(resolved_video.name).suffix.lstrip('.')}",
+                    f"{title_query} 中文字幕 {'2160p' if '2160' in resolved_video.name else ('1080p' if '1080' in resolved_video.name else '')}".strip(),
+                ],
+                "preferredFormats": ["ass", "srt"],
+                "avoidKeywords": ["CAM", "TS", "The.Asylum", "Asylum"],
+            }
         else:
             base_record["skipReason"] = "existing_sidecar_present" if attempts else "already_satisfied"
             base_record.pop("manualRequiredReason", None)
@@ -6749,6 +6820,7 @@ def command_subs(args) -> int:
             allow_upgrade_override=True if args.allow_upgrade_from_mt else None,
             force_subs=bool(args.force_subs), dry_run=dry_run, offline=offline,
             prefer_release=getattr(args, "prefer_release", None), reject_release=getattr(args, "reject_release", None),
+            import_files=getattr(args, "import_files", None), import_urls=getattr(args, "import_urls", None),
         )
         return result
 
@@ -7730,6 +7802,8 @@ def parser() -> argparse.ArgumentParser:
     subs_parser.add_argument("--force-subs", action="store_true", help="Search even when a complete Chinese subtitle already exists (noClobber still applies)")
     subs_parser.add_argument("--prefer-release", help="Prioritize candidates containing these comma-separated release keywords (e.g. 2160p.UHD,Remux)")
     subs_parser.add_argument("--reject-release", help="Skip candidates containing these comma-separated release keywords (e.g. Asylum,CAM)")
+    subs_parser.add_argument("--import-file", dest="import_files", action="append", help="Import a downloaded local subtitle file/archive (.srt/.ass/.zip/.rar/.7z) instead of querying online providers; repeatable")
+    subs_parser.add_argument("--import-url", dest="import_urls", action="append", help="Download and import a public subtitle URL directly instead of querying online providers; repeatable")
     subs_parser.add_argument("--target", help="Archive target preset (used with --sweep or show-folder resolution)")
     subs_parser.add_argument("--sweep", nargs="?", const="", help="Inspect an existing library root (or configured target preset) for missing subtitles")
     subs_parser.add_argument("--metadata", help="Metadata JSON path supplying title/ids")

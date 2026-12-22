@@ -1763,6 +1763,74 @@ def assert_subs_contract(root: Path):
         finally:
             alt_srv.shutdown()
             alt_srv.server_close()
+            AltApiHandler.do_GET = orig_alt_get
+
+        # Import & multi-source fallback:
+        # (a) OpenSubtitles completely disabled -> custom backup API installs automatically (provider = backup_api).
+        bk_srv = SubServer(("127.0.0.1", 0), AltApiHandler)
+        bk_th = threading.Thread(target=bk_srv.serve_forever, daemon=True)
+        bk_th.start()
+        bk_port = bk_srv.server_address[1]
+        backup_cfg = json.loads(Path(alt_cfg_path).read_text(encoding="utf-8"))
+        backup_cfg["subs"]["providers"]["alt_custom_api"]["baseUrl"] = f"http://127.0.0.1:{bk_port}"
+        backup_cfg["subs"]["providers"]["opensubtitles"] = {"enabled": False, "type": "api"}
+        backup_cfg_path = write_config(subs_dir / "config-backup.json", backup_cfg)
+        bk_env = {**alt_env, "MEDIA_DOWNLOADER_CONFIG": str(backup_cfg_path)}
+        bk_movie = subs_dir / "BackupMovie.mkv"
+        make_video(bk_movie, seconds=4)
+        # Patch AltApiHandler to return BackupMovie.srt release when q=BackupMovie so local episode naming matches
+        def alt_get_backup(self_h):
+            if self_h.path.startswith("/alt-sub"):
+                raw_b = srt_text.encode("utf-8")
+                self_h.send_response(200)
+                self_h.send_header("Content-Type", "text/plain; charset=utf-8")
+                self_h.send_header("Content-Length", str(len(raw_b)))
+                self_h.end_headers()
+                self_h.wfile.write(raw_b)
+                return
+            # Serve search with matching BackupMovie title
+            raw_s = json.dumps({"results": [{"title": "BackupMovie.1080p.zh-CN.srt", "downloadUrl": f"http://127.0.0.1:{bk_port}/alt-sub.srt"}]}).encode()
+            self_h.send_response(200)
+            self_h.send_header("Content-Type", "application/json")
+            self_h.send_header("Content-Length", str(len(raw_s)))
+            self_h.end_headers()
+            self_h.wfile.write(raw_s)
+        AltApiHandler.do_GET = alt_get_backup
+        try:
+            bk_res = json.loads(run([
+                sys.executable, str(SCRIPT), "subs", "BackupMovie", str(bk_movie), "--type", "movie",
+            ], env=bk_env).stdout)
+            assert bk_res["results"][0]["action"] == "installed" and bk_res["results"][0]["provider"] == "alt_custom_api", bk_res
+        finally:
+            bk_srv.shutdown()
+            bk_srv.server_close()
+
+        # (b) --import-file works offline even with ALL online providers disabled; bad file produces agentFallback guidance.
+        imp_cfg = dict(cfg)
+        imp_cfg["subs"] = {**cfg["subs"], "providers": {"opensubtitles": {"enabled": False, "type": "api"}}, "dropInDir": str(subs_dir / "alt-empty-drop")}
+        imp_cfg_path = write_config(subs_dir / "config-import.json", imp_cfg)
+        imp_env = {**subs_env, "MEDIA_DOWNLOADER_CONFIG": str(imp_cfg_path)}
+        imp_movie = subs_dir / "ImpMovie.mkv"
+        make_video(imp_movie, seconds=4)
+        agent_sub = subs_dir / "found-on-web.zip"
+        with zipfile.ZipFile(agent_sub, "w") as zh:
+            zh.writestr("Odyssey.2026.chs.srt", srt_text.encode("utf-8"))
+            zh.writestr("readme.txt", "ad text")
+        imp_res = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "ImpMovie", str(imp_movie), "--type", "movie", "--offline", "--import-file", str(agent_sub),
+        ], env=imp_env).stdout)
+        assert imp_res["results"][0]["action"] == "installed" and imp_res["results"][0]["provider"] == "import_file", imp_res
+        assert imp_movie.with_name("ImpMovie.zh.ass").is_file()
+        # Failed import yields agentFallback
+        bad_sub = subs_dir / "bad.srt"
+        bad_sub.write_text("1\n00:00:00,100 --> 00:00:00,500\n英文 English only line\n", encoding="utf-8")
+        imp_movie2 = subs_dir / "ImpMovie2.mkv"
+        make_video(imp_movie2, seconds=4)
+        imp_bad = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "ImpMovie2", str(imp_movie2), "--type", "movie", "--offline", "--import-file", str(bad_sub),
+        ], env=imp_env).stdout)
+        assert imp_bad["results"][0]["action"] == "manual_required"
+        assert imp_bad["results"][0].get("agentFallback", {}).get("keywords"), imp_bad
 
         # Identity triple-gate checks:
         t_target = {"title": "Trust No One: The Hunt for the Crypto King", "year": 2022, "tmdbId": 936000, "imdbId": "tt16494320", "features": {}}
@@ -2104,7 +2172,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.5.5 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.5.6 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2589,7 +2657,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.5.5"
+            assert doctor_payload["version"] == "0.5.6"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -2727,7 +2795,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.5.5" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.5.6" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

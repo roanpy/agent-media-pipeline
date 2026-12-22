@@ -262,3 +262,15 @@ python3 /path/to/skill-creator/scripts/quick_validate.py .
 - **用英文原名与 ID 检索**：优先取 `metadata.originalTitle` 和 `ids.tmdb`/`ids.imdb`（或同目录 `.nfo` 里的 `originaltitle`/`uniqueid`）去搜索，避免拿中文片名去英文源搜不到。
 - **下载前三重身份门**：下载接口调用前先核对 `feature_details` 里的 TMDB/IMDb ID 和年份，不一致或命中 `Asylum` 山寨关键词直接跳过（0 配额消耗）；OpenSubtitles 自带的 `machine_translated`/`ai_translated` 标记也会被识别，需 `--allow-mt` 才允许使用。
 - **503 与验证码区分**：HTTP 503 视为服务端临时过载，做短退避重试，失败也只冷却 `transientCooldownSeconds`（默认 10 分钟），不会像人机验证那样直接熔断 1 小时。
+
+
+### 外部 Agent 上网搜字幕兜底与导入（v0.5.6）
+
+当联网字幕源故障（如 OpenSubtitles 返回 HTTP 503 配额/会员限制）或没有匹配结果时：
+
+1. **备用源自动继续**：同一次命令会继续尝试其他已启用源（本地缓存、`dropInDir`、自定义 API、ASSRT 等），完全不依赖 OpenSubtitles。
+2. **AI 自行上网搜索并导入（0 API 配额）**：`manual_required` 结果里会返回 `agentFallback`（含英文原名 `queryTitle`、年份、`releaseTag`、推荐搜索词和避坑词），外部 AI 可以用自己的网页搜索/浏览器去字幕网站找匹配该 Release 的中文字幕（不绕验证码），下载到临时目录后交给技能质检落盘：
+   - `./run.sh subs "<标题>" "<视频路径>" --type movie --import-file /tmp/subtitle.zip`（支持 `.srt`/`.ass`/`.ssa`/`.vtt`/`.zip`/`.rar`/`.7z` 或文件夹）
+   - `./run.sh subs "<标题>" "<视频路径>" --type movie --import-url "https://.../sub.srt"`
+   - 导入走完整的解包防穿越、Big5/GB18030 转 UTF-8、`opencc` 简繁转换、CJK 占比、覆盖率与时间轴校验、`noClobber` 保护和标准 `.zh.ass` 命名，**完全不消耗 OpenSubtitles 下载配额**。
+- **503 真实原因透传**：解析 OpenSubtitles 返回体中的 `message`/`errors`，如果是 VIP 会员专享限制会直接报错原因并避免无意义立即重试。

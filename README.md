@@ -261,3 +261,15 @@ The project source is released under the [MIT License](LICENSE). FFmpeg, aria2, 
 - **Query by original title and IDs**: `subs` reads `metadata.originalTitle`, `ids.tmdb`/`ids.imdb` or adjacent `movie.nfo`/episode `.nfo` (`<originaltitle>`, `<uniqueid>`) to build search queries and pass `imdb_id`/`tmdb_id` filters to providers, instead of sending only a localized Chinese title.
 - **Triple identity gate before spending quota**: OpenSubtitles `feature_details` (`tmdb_id`, `imdb_id`, `year`, `title`) is checked before any download call: contradicting TMDB/IMDb IDs, conflicting years, or known spoof keywords (`Asylum`) are rejected at zero download cost. Machine-translated flags returned by the provider (`machine_translated`/`ai_translated`) are respected and require `--allow-mt`. CLI `--prefer-release` and `--reject-release` let callers narrow to specific release groups/formats.
 - **503 vs human challenges**: HTTP 503 (server overload/maintenance) is retried with short backoff and falls back to a short cooldown (`transientCooldownSeconds`, default `600`s) instead of a 1-hour human-challenge circuit break. True CAPTCHA/Turnstile/401/403/429 responses still trip the strict circuit breaker and are never bypassed.
+
+
+### Agent web-search fallback and subtitle import (v0.5.6)
+
+When online subtitle providers fail (e.g. OpenSubtitles returns HTTP 503 with quota/VIP limits) or return no match:
+
+1. **Other configured providers still run** in the same command (local cache, `dropInDir`, custom `api`, ASSRT, etc.), regardless of whether OpenSubtitles is configured or enabled.
+2. **`agentFallback` guidance**: `manual_required` results now include `agentFallback` with `queryTitle` (original English title), `year`, `releaseTag`, `keywords`, and `avoidKeywords`. An external AI agent can use its own web search / browser to find the matching subtitle on public subtitle sites (without bypassing CAPTCHAs or paywalls), download it to a temp file/archive, and pass it back to the pipeline:
+   - `./run.sh subs "<Title>" "<VideoPath>" --type movie --import-file /tmp/subtitle.zip` (supports `.srt`, `.ass`, `.ssa`, `.vtt`, `.zip`, `.rar`, `.7z`, or a folder)
+   - `./run.sh subs "<Title>" "<VideoPath>" --type movie --import-url "https://.../sub.srt"`
+   - Imports run the full safety and quality gates (safe unpacking, Big5/GB18030 → UTF-8, opencc conversion, CJK ratio, coverage, timeline checks, `noClobber`, standard `.zh.ass` naming) and consume **zero OpenSubtitles API quota**.
+- **Better error detail**: HTTP 503 responses from OpenSubtitles parse the server's `message`/`errors` body (surfacing VIP/subscription restrictions explicitly and avoiding pointless immediate retries when the message says VIP/premium is required).
