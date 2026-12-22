@@ -1832,7 +1832,7 @@ def assert_subs_contract(root: Path):
         assert imp_bad["results"][0]["action"] == "manual_required"
         assert imp_bad["results"][0].get("agentFallback", {}).get("keywords"), imp_bad
 
-        # --- New P0/P1 regressions for v0.6.1 ---
+        # --- New P0/P1 regressions for v0.6.2 ---
         # 1) 503 failure does NOT increment dailyDownloadCount; only attemptFailures; successful download respects server 'remaining'.
         class CountHandler(http.server.BaseHTTPRequestHandler):
             mode = "fail"
@@ -2057,6 +2057,85 @@ def assert_subs_contract(root: Path):
         assert "providersState" in subs_check_item, subs_check_item
         for _pn, _ps in subs_check_item["providersState"].items():
             assert {"dailyDownloadCount", "attemptFailures", "lastServerRemaining"}.issubset(_ps.keys()), _ps
+
+        # SubDL native adapter test (stubbed): verifies api_key, relative URL prefixing with dl host, language CN->zh-CN, IMDb param, ai flag.
+        subdl_seen = []
+
+        class SubDLStub(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                subdl_seen.append(self.path)
+                if self.path.startswith("/api/v1/subtitles"):
+                    # Report relative URL so adapter must prefix with downloadBaseUrl.
+                    payload = {"status": True, "subtitles": [
+                        {"id": 1, "release_name": "SubDLMovie.2024.1080p.WEB-DL.zh-CN", "language": "CN", "url": "/dl/sub-cn.zip", "ai": False},
+                        {"id": 2, "release_name": "TestMovie.2024.1080p.AI", "language": "CN", "url": "/dl/sub-ai.zip", "ai": True},
+                    ]}
+                elif self.path.startswith("/dl/sub-cn"):
+                    import io as _io
+                    buf = _io.BytesIO()
+                    with zipfile.ZipFile(buf, "w") as zf:
+                        zf.writestr("TestMovie.2024.1080p.zh-CN.srt", srt_text.encode("utf-8"))
+                    raw_z = buf.getvalue()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(len(raw_z)))
+                    self.end_headers()
+                    self.wfile.write(raw_z)
+                    return
+                else:
+                    payload = {"status": False}
+                raw_p = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw_p)))
+                self.end_headers()
+                self.wfile.write(raw_p)
+
+        sd_srv = SubServer(("127.0.0.1", 0), SubDLStub)
+        sd_th = threading.Thread(target=sd_srv.serve_forever, daemon=True)
+        sd_th.start()
+        try:
+            # Monkeypatch downloadBaseUrl to point to local stub to avoid public calls during tests.
+            orig_sd_fn = module.subs_search_subdl
+
+            def wrapped_search_sd(config_arg, pname, prov, target_arg, staging_arg, **kw):
+                prov2 = dict(prov, downloadBaseUrl=f"http://127.0.0.1:{sd_srv.server_address[1]}")
+                return orig_sd_fn(config_arg, pname, prov2, target_arg, staging_arg, **kw)
+
+            module.subs_search_subdl = wrapped_search_sd
+            sd_prov = {
+                "name": "subdl", "enabled": True, "type": "api", "apiFlavor": "subdl",
+                "baseUrl": f"http://127.0.0.1:{sd_srv.server_address[1]}", "allowPrivate": True,
+                "downloadBaseUrl": f"http://127.0.0.1:{sd_srv.server_address[1]}",
+                "priority": 1, "rateLimitSeconds": 0, "maxDownloadsPerRun": 1,
+                "auth": {"type": "token_param", "apiKeyEnv": "SUBDL_TEST_KEY", "tokenParam": "api_key"},
+            }
+            sd_cfg = {**cfg, "stateDir": str(subs_dir / "sd-state"), "subs": {**cfg["subs"], "allowMt": False, "providers": {"subdl": sd_prov}, "dropInDir": str(subs_dir / "alt-empty-drop")}}
+            sd_env = {k: v for k, v in os.environ.items() if k not in {"MEDIA_DOWNLOADER_OFFLINE", "SUBDL_TEST_KEY", "SUBDL_API_KEY"}}
+            sd_env["MEDIA_DOWNLOADER_CONFIG"] = str(write_config(subs_dir / "config-sd.json", sd_cfg))
+            sd_env["SUBDL_TEST_KEY"] = "subdl-secret-key-999"
+            sd_env["SUBDL_API_KEY"] = "subdl-secret-key-999"
+            sd_movie = subs_dir / "SubDLMovie.mkv"
+            make_video(sd_movie, seconds=4)
+            # Pass metadata with title SubDLMovie and year 2024
+            sd_meta = subs_dir / "sd-meta.json"
+            sd_meta.write_text(json.dumps({"title": "SubDLMovie", "originalTitle": "SubDLMovie", "year": 2024, "ids": {"imdb": "tt1234567"}}), encoding="utf-8")
+            sd_res = json.loads(run([
+                sys.executable, str(SCRIPT), "subs", "SubDLMovie", str(sd_movie), "--type", "movie", "--metadata", str(sd_meta), "--providers", "subdl",
+            ], env=sd_env).stdout)
+            assert sd_res["results"][0]["action"] == "installed" and sd_res["results"][0]["provider"] == "subdl", sd_res
+            assert sd_res["results"][0]["machineTranslated"] is False
+            search_urls = [u for u in subdl_seen if u.startswith("/api/v1/subtitles")]
+            assert search_urls and "api_key=subdl-secret-key-999" in search_urls[0] and "imdb_id=tt1234567" in search_urls[0], search_urls
+            # Ensure secret key never leaks into command JSON output
+            assert "subdl-secret-key-999" not in json.dumps(sd_res)
+        finally:
+            module.subs_search_subdl = orig_sd_fn
+            sd_srv.shutdown()
+            sd_srv.server_close()
 
         # Identity triple-gate checks:
         t_target = {"title": "Trust No One: The Hunt for the Crypto King", "year": 2022, "tmdbId": 936000, "imdbId": "tt16494320", "features": {}}
@@ -2398,7 +2477,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.6.1 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.6.2 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2883,7 +2962,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.6.1"
+            assert doctor_payload["version"] == "0.6.2"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -3021,7 +3100,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.6.1" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.6.2" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

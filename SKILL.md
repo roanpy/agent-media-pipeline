@@ -174,6 +174,14 @@ Archive performs a complete conflict preflight before copying and rejects an out
 
 ## Subtitle fallback & agent web search
 
+### Subtitle decision cheat-sheet (follow in order)
+
+1. **Check first, never duplicate**: movies and TV both keep existing complete Chinese text tracks/sidecars (`skipped_existing`). `--merge` and `noClobber` stay on.
+2. **Movie auto-fill**: with `autoMovieOnline: true`, missing Chinese subtitles on movies automatically search enabled online providers by `priority` (recommended order: `subdl` priority 1 → `opensubtitles` priority 2 → others). SubDL matches by `imdbId` and keeps scarce OpenSubtitles downloads untouched.
+3. **TV on demand**: TV automatically checks only local cache/`dropInDir` (`autoTvOnline: false`). Add `--sub-auto` to a specific run to allow online search for that TV run. When batch-processing many episodes, pass `--max-api-downloads N` to cap total paid/limited API downloads across all providers in that run.
+4. **Quota visibility**: `./run.sh doctor` reports `subs.providersState` with `dailyDownloadCount` (successful downloads only), `attemptFailures` (failed/503 attempts), `lastServerRemaining` (server truth when returned), and `coolingDown`.
+5. **If `subs` returns `manual_required`**: do not loop or retry a failing API. Read `agentFallback` and actively use your own web search to find the matching Chinese subtitle (or ask the user only when a site requires manual CAPTCHA/login), download the `.srt/.ass/.zip` to `/tmp/`, and install with `./run.sh subs "<Title>" "<VideoPath>" --type movie --import-file /tmp/<file>`. Add `--also-file <english.srt>` if you also downloaded English and the user wants bilingual ASS.
+
 OpenSubtitles is only ONE optional subtitle provider. Never stop after it fails:
 
 1. **Automatic provider chain**: `subs` tries every enabled provider in `subs.providers` by `priority` (local cache / `dropInDir`, custom `api` endpoints, ASSRT, OpenSubtitles, etc.). HTTP 503 / quota exhaustion on OpenSubtitles only cools down that provider (`transientCooldownSeconds`, default 600s); remaining providers keep running in the same command. Never enable `--allow-mt` unless the user explicitly accepts machine translation.

@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -4971,7 +4971,7 @@ def subs_read_private_secret_value(env_name: str, file_value: str, label: str) -
     value = os.environ.get(env_name, "").strip() if env_name else ""
     if not value and env_name:
         value = subs_read_env_from_private_files(env_name)
-    return ""
+    return value
 
 
 def subs_read_env_from_private_files(env_name: str) -> str:
@@ -5892,6 +5892,74 @@ def subs_search_generic_api(config: dict, provider_name: str, provider: dict, ta
     return results
 
 
+def subs_search_subdl(config: dict, provider_name: str, provider: dict, target: dict, staging: Path, *, persist: bool = True) -> list[dict]:
+    base_url = str(provider.get("baseUrl") or "https://api.subdl.com").rstrip("/")
+    params: dict[str, str] = {
+        "languages": str(provider.get("languages", "ZH,CN,CHS")),
+        "subs_per_page": str(min(30, max(1, int(provider.get("subsPerPage", 20))))),
+        "type": "episode" if target["mediaType"] == "tv" else "movie",
+        "unpack": "1",
+    }
+    if target.get("imdbId"):
+        params["imdb_id"] = str(target["imdbId"])
+    elif target.get("tmdbId"):
+        params["tmdb_id"] = str(target["tmdbId"])
+    else:
+        params["film_name"] = str(target.get("title") or "")
+    if target.get("year") and "imdb_id" not in params and "tmdb_id" not in params:
+        params["year"] = str(target["year"])
+    if target["mediaType"] == "tv":
+        if target.get("season") is not None:
+            params["season_number"] = str(int(target["season"]))
+        if target.get("episode") is not None:
+            params["episode_number"] = str(int(target["episode"]))
+
+    url = f"{base_url}/api/v1/subtitles?{urllib.parse.urlencode(params)}"
+    raw, _headers, _status = subs_http_request(config, provider_name, provider, url, expected_json=True, persist=persist)
+    data = json.loads(raw.decode("utf-8"))
+    items = data.get("subtitles") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+
+    download_prefix = str(provider.get("downloadBaseUrl") or "https://dl.subdl.com").rstrip("/")
+    results = []
+    for item in items[:30]:
+        if not isinstance(item, dict):
+            continue
+        rel_url = str(item.get("url") or "")
+        if not rel_url:
+            continue
+        full_url = rel_url if rel_url.startswith("http") else f"{download_prefix}{rel_url if rel_url.startswith('/') else '/' + rel_url}"
+        # If unpack=1 returned unpacked files list, prefer exact episode unpacked file links when present.
+        unpack_list = item.get("unpack_files") or []
+        candidate_urls: list[tuple[str, str]] = [(str(item.get("release_name") or item.get("subtitle_name") or "sub"), full_url)]
+        if isinstance(unpack_list, list) and unpack_list and target["mediaType"] == "tv":
+            ep = target.get("episode")
+            for uf in unpack_list:
+                if not isinstance(uf, dict):
+                    continue
+                uf_name = str(uf.get("name") or uf.get("filename") or "")
+                uf_url = str(uf.get("url") or "")
+                ep_match = re.search(r"(?i)E(\d{1,3})\b", uf_name)
+                if ep is not None and ep_match and int(ep_match.group(1)) == int(ep) and uf_url:
+                    candidate_urls = [(uf_name, uf_url if uf_url.startswith("http") else f"{download_prefix}{uf_url if uf_url.startswith('/') else '/' + uf_url}")]
+                    break
+
+        release_name = str(item.get("release_name") or item.get("subtitle_name") or item.get("name") or "")
+        raw_lang_code = str(item.get("language") or "").upper()
+        lang_code = {"CN": "zh-CN", "CHS": "zh-CN", "ZH-CN": "zh-CN", "ZH": "zh-TW", "CHT": "zh-TW", "ZH-TW": "zh-TW"}.get(raw_lang_code, raw_lang_code.lower() or "zh-CN")
+        is_ai = bool(item.get("ai") or item.get("is_ai") or item.get("ai_translated") or str(item.get("type", "")).casefold() == "ai")
+        for cand_label, cand_url in candidate_urls:
+            results.append({
+                "providerKind": "subdl", "kind": "download_url", "downloadUrl": cand_url,
+                "name": cand_label, "releaseName": release_name or cand_label,
+                "language": lang_code, "isMt": is_ai,
+                "hearingImpaired": bool(item.get("hi") or item.get("hearing_impaired")),
+            })
+            break
+    return results
+
+
 def subs_search_assrt(config: dict, provider_name: str, provider: dict, target: dict, staging: Path, *, persist: bool = True) -> list[dict]:
     base_url = str(provider.get("baseUrl") or "").rstrip("/")
     params: dict[str, str] = {"q": target["title"], "count": "20", "pos": "0", "is_file": "1"}
@@ -6377,6 +6445,7 @@ def subs_collect_candidates(
     config: dict, target: dict, staging: Path, *, providers_filter: list[str] | None, exclude: set[str],
     allow_mt: bool, offline: bool, max_candidates: int = 12, persist: bool = True,
     prefer_release: str | None = None, reject_release: str | None = None,
+    download_budget: dict | None = None,
 ) -> tuple[list[dict], list[dict]]:
     decision: dict = target["decision"]
     settings = subs_settings(config)
@@ -6428,7 +6497,9 @@ def subs_collect_candidates(
                 attempts.append({"provider": provider_name, "status": "skipped", "reason": "circuit_open"})
                 continue
             try:
-                if provider.get("apiFlavor") == "assrt":
+                if provider.get("apiFlavor") == "subdl":
+                    raw_candidates = subs_search_subdl(config, provider_name, provider, target, staging, persist=persist)
+                elif provider.get("apiFlavor") == "assrt":
                     raw_candidates = subs_search_assrt(config, provider_name, provider, target, staging, persist=persist)
                 elif "searchUrlTemplate" in provider or ptype == "web_mt":
                     raw_candidates = subs_search_generic_api(config, provider_name, provider, target, staging, persist=persist)
@@ -6518,6 +6589,19 @@ def subs_collect_candidates(
                 attempts.append({"provider": provider_name, "status": "budget_guard_stop", "reason": f"max_downloads_per_run={max_downloads_this_run}"})
                 break
             if item.get("kind") not in {"file", "archive"}:
+                if download_budget is not None and download_budget.get("remaining") is not None:
+                    lock_obj = download_budget.get("lock")
+                    if lock_obj is not None:
+                        with lock_obj:
+                            if download_budget["remaining"] <= 0:
+                                attempts.append({"provider": provider_name, "status": "global_budget_stop", "reason": "max_api_downloads reached"})
+                                break
+                            download_budget["remaining"] -= 1
+                    elif download_budget["remaining"] <= 0:
+                        attempts.append({"provider": provider_name, "status": "global_budget_stop", "reason": "max_api_downloads reached"})
+                        break
+                    else:
+                        download_budget["remaining"] -= 1
                 downloads_this_provider += 1
             try:
                 blobs = subs_fetch_candidate_material(config, provider_name, provider, item, staging, target, persist=persist)
@@ -6738,6 +6822,7 @@ def subs_process_video(
     prefer_release: str | None = None, reject_release: str | None = None,
     import_files: list[str] | None = None, import_urls: list[str] | None = None,
     also_files: list[str] | None = None, source_kind: str | None = None, allowed_domains: list[str] | None = None,
+    download_budget: dict | None = None,
 ) -> dict:
     settings = subs_settings(config)
     if not dry_run:
@@ -6900,6 +6985,7 @@ def subs_process_video(
                 config, target, staging, providers_filter=providers_filter, exclude=exclude or set(),
                 allow_mt=allow_mt, offline=offline, persist=not dry_run,
                 prefer_release=prefer_release, reject_release=reject_release,
+                download_budget=download_budget,
             )
             best_non_mt = next((item for item in candidates if not item["isMt"]), None)
             if best_non_mt is None and allow_mt and settings.get("ocrMode", "auto") != "off":
@@ -7117,9 +7203,13 @@ def command_subs(args) -> int:
         title = args.title
 
     concurrency = max(1, min(4, int(getattr(args, "concurrency", 1) or 1)))
+    max_api_downloads = getattr(args, "max_api_downloads", None)
+    budget_lock = threading.Lock()
+    shared_download_budget = ({"remaining": int(max_api_downloads), "lock": budget_lock} if max_api_downloads is not None and int(max_api_downloads) > 0 else None)
+
     # Reuse one downloaded season pack from cache: prefetch episodes in parallel only after cache pass if needed.
     def process_one(video: Path) -> dict:
-        result = subs_process_video(
+        return subs_process_video(
             config, video, media_type=args.media_type, default_season=args.season if args.season is not None else 1,
             episode_offset=args.episode_offset, metadata=metadata,
             providers_filter=providers_filter, exclude=exclude,
@@ -7130,8 +7220,8 @@ def command_subs(args) -> int:
             import_files=getattr(args, "import_files", None), import_urls=getattr(args, "import_urls", None),
             also_files=getattr(args, "also_files", None), source_kind=getattr(args, "source_kind", None),
             allowed_domains=[d.strip() for d in (getattr(args, "allow_domain", None) or "").split(",") if d.strip()] or None,
+            download_budget=shared_download_budget,
         )
-        return result
 
     if concurrency > 1 and len(videos) > 1 and not dry_run:
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
@@ -8163,6 +8253,7 @@ def parser() -> argparse.ArgumentParser:
     subs_parser.add_argument("--dry-run", action="store_true", help="Return planned actions without writing subtitle files or state")
     subs_parser.add_argument("--offline", action="store_true")
     subs_parser.add_argument("--concurrency", type=int, default=1, help="Parallel workers for folder/sweep runs (1-4; rate limits still apply per provider)")
+    subs_parser.add_argument("--max-api-downloads", type=int, help="Hard cap on total online subtitle downloads across all API providers in this run (protects daily quotas)")
     subs_parser.set_defaults(handler=command_subs, media_type="tv")
     for name in ("ingest", "resume", "download"):
         add_pipeline_arguments(commands.add_parser(name, help="Acquire, transcode, organize, and archive/deliver"), source_required=False)

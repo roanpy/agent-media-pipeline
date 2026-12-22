@@ -271,34 +271,23 @@
         "name": "subdl",
         "enabled": false,
         "type": "api",
-        "priority": 4,
+        "apiFlavor": "subdl",
         "baseUrl": "https://api.subdl.com",
+        "priority": 1,
         "media": [
           "movie",
           "tv"
         ],
-        "rateLimitSeconds": 3,
+        "languages": "ZH,CN,CHS",
+        "subsPerPage": 20,
+        "rateLimitSeconds": 2,
         "dailyBudget": 0,
+        "maxDownloadsPerRun": 2,
         "onChallenge": "circuit_break",
         "auth": {
           "type": "token_param",
           "apiKeyEnv": "SUBDL_API_KEY",
           "tokenParam": "api_key"
-        },
-        "search": {
-          "url": "https://api.subdl.com/api/v1/subtitles",
-          "params": {
-            "imdb_id": "{imdbId}",
-            "languages": "ZH",
-            "subs_per_page": "20"
-          },
-          "map": {
-            "items": "$.subtitles[*]",
-            "id": "$.id",
-            "title": "$.release_name",
-            "url": "$.url",
-            "lang": "$.language"
-          }
         }
       }
     },
