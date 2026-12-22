@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import datetime as dt
 import errno
@@ -33,7 +34,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -4094,9 +4095,12 @@ def subs_classify_inventory(inventory: dict) -> dict:
         if not ok and reason != "und":
             continue
         record = {"source": "embedded", "track": track}
-        if language == "zh-hk":
+        tag_text = f"{track.get('title') or ''} {track.get('handlerName') or ''}".casefold()
+        tag_hk = any(hint in tag_text for hint in SUBS_ZH_HK_HINTS) or "cantonese" in tag_text
+        tag_tw = any(hint in tag_text for hint in ("繁體", "繁体", "traditional"))
+        if language == "zh-hk" or (tag_hk and (language.startswith("zh") or language in {"zho", "chi", "und"})):
             hk.append(record)
-        elif language in {"zh-tw", "zh-hant"}:
+        elif language in {"zh-tw", "zh-hant"} or (tag_tw and (language.startswith("zh") or language in {"zho", "chi", "und"})):
             traditional.append(record)
         elif language == "und":
             und.append(record)
@@ -4137,6 +4141,13 @@ def subs_extract_embedded_cues(source: Path, track: dict, work_dir: Path) -> lis
     delivery = subtitle_delivery(track)
     if delivery["extension"] == ".mks":
         return []
+    source_stat = source.stat()
+    ordinal = int(track.get("subtitleOrdinal", track.get("ordinal", 0)))
+    cache_key = f"emb|{source.resolve()}|{source_stat.st_size}|{source_stat.st_mtime_ns}|{ordinal}|{delivery['extension']}"
+    cached_text = subs_probe_cache_get(source_stat, cache_key)
+    if cached_text is not None:
+        _info, cached_cues = subs_parse_text(cached_text, delivery["extension"])
+        return cached_cues
     target = work_dir / f"embedded-{int(track.get('subtitleOrdinal', track.get('ordinal', 0)))}{delivery['extension']}"
     command = embedded_subtitle_command(source, target, track, 0)
     result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
@@ -4145,15 +4156,104 @@ def subs_extract_embedded_cues(source: Path, track: dict, work_dir: Path) -> lis
     raw = target.read_bytes()
     decoded, _ = subs_decode_bytes(raw)
     _info, cues = subs_parse_text(decoded, delivery["extension"])
+    subs_probe_cache_put(source_stat, cache_key, decoded)
     return cues
 
 
 def subs_sidecar_cues(sidecar: dict) -> list[dict]:
     path = Path(sidecar["path"])
+    source_stat = path.stat()
+    cache_key = f"sc|{path.resolve()}|{source_stat.st_size}|{source_stat.st_mtime_ns}|{sidecar.get('extension', 'srt')}"
+    cached_text = subs_probe_cache_get(source_stat, cache_key)
+    if cached_text is not None:
+        _info, cached_cues = subs_parse_text(cached_text, "." + sidecar.get("extension", "srt"))
+        return cached_cues
     raw = path.read_bytes()
     decoded, _ = subs_decode_bytes(raw)
     _info, cues = subs_parse_text(decoded, "." + sidecar.get("extension", "srt"))
+    subs_probe_cache_put(source_stat, cache_key, decoded)
     return cues
+
+
+def subs_probe_cache_file(config: dict | None = None) -> Path:
+    if config is None:
+        env_state = os.environ.get("MEDIA_DOWNLOADER_STATE_DIR")
+        return (resolve_path(env_state) if env_state else subs_state_dir({"stateDir": ""})).joinpath("subs", "probe-cache.json")
+    return subs_state_dir(config) / "probe-cache.json"
+
+
+_SUBS_CACHE_READONLY = False
+
+
+def subs_probe_cache_get(source_stat, cache_key: str) -> str | None:
+    # Only cache entries matching exact stat identity; bounded JSON cache written atomically.
+    cache_path = subs_probe_cache_file()
+    try:
+        data = read_json(cache_path, {})
+    except Exception:
+        return None
+    entry = data.get(cache_key)
+    if isinstance(entry, dict) and isinstance(entry.get("text"), str):
+        return entry["text"]
+    return None
+
+
+def subs_probe_cache_put(source_stat, cache_key: str, text: str) -> None:
+    if _SUBS_CACHE_READONLY or len(text) > 2_000_000:
+        return
+    cache_path = subs_probe_cache_file()
+    try:
+        with json_lock(cache_path):
+            data = read_json(cache_path, {})
+            if len(data) >= 3000 and cache_key not in data:
+                # Evict arbitrary oldest half when full to stay bounded.
+                items = list(data.items())[:1500]
+                data = dict(items)
+            data[cache_key] = {"text": text, "savedAt": time.time()}
+            atomic_json(cache_path, data, private=True)
+    except Exception:
+        pass
+
+
+def subs_inventory_cached(config: dict, video_path: Path) -> dict:
+    source_stat = video_path.stat()
+    identity = f"inv|{video_path.resolve()}|{source_stat.st_size}|{source_stat.st_mtime_ns}"
+    cache_path = subs_state_dir(config) / "inventory-cache.json"
+    try:
+        data = read_json(cache_path, {})
+        cached = data.get(identity)
+        if isinstance(cached, dict) and cached.get("subtitleTracks") is not None:
+            # Re-scan external sidecars cheaply via directory stat only if sidecar mtimes unchanged:
+            sidecars_match = True
+            for item in cached.get("externalSubtitleFiles", []):
+                sp = Path(item["path"])
+                try:
+                    st = sp.stat()
+                    if st.st_size != item.get("sizeBytes") or st.st_mtime_ns != item.get("mtimeNs"):
+                        sidecars_match = False
+                        break
+                except OSError:
+                    sidecars_match = False
+                    break
+            # Count sidecars currently present to detect additions/deletions.
+            current_sidecars = [p for p in video_path.parent.iterdir() if p.name.startswith(f"{video_path.stem}.") and p.suffix.lower() in SUBTITLE_EXTS] if video_path.parent.is_dir() else []
+            if sidecars_match and len(current_sidecars) == len(cached.get("externalSubtitleFiles", [])):
+                return cached
+    except Exception:
+        pass
+    info = track_inventory(video_path)
+    if _SUBS_CACHE_READONLY:
+        return info
+    try:
+        with json_lock(cache_path):
+            data = read_json(cache_path, {})
+            if len(data) >= 2000:
+                data = dict(list(data.items())[-1000:])
+            data[identity] = info
+            atomic_json(cache_path, data, private=True)
+    except Exception:
+        pass
+    return info
 
 
 def subs_detect_zh_variant(text: str) -> str | None:
@@ -4671,13 +4771,85 @@ def subs_provider_headers(provider: dict) -> tuple[dict, list[str]]:
         env_name = str(auth.get("apiKeyEnv") or auth.get("tokenEnv") or "")
         value = os.environ.get(env_name, "") if env_name else ""
         if not value:
-            raise RuntimeError(f"缺少环境变量 {env_name or '<unset>'}")
+            file_value = str(auth.get("apiKeyFile") or auth.get("filePath") or "").strip()
+            if file_value:
+                key_path = Path(file_value).expanduser()
+                descriptor = open_private_input(key_path, f"provider {provider.get('name', '')} 密钥文件", 64 * 1024)
+                with os.fdopen(descriptor, encoding="utf-8") as handle:
+                    value = handle.read().strip()
+        if not value:
+            raise RuntimeError(f"缺少密钥（环境变量 {env_name or '<unset>'} 或 auth.apiKeyFile 0600 文件）")
         secrets.append(value)
         if kind == "api_key_header":
             headers[str(auth.get("authHeader") or "Api-Key")] = value
         elif kind == "bearer_token":
             headers["Authorization"] = f"Bearer {value}"
     return headers, secrets
+
+
+def subs_read_private_secret_value(env_name: str, file_value: str, label: str) -> str:
+    value = os.environ.get(env_name, "").strip() if env_name else ""
+    if value:
+        return value
+    if file_value:
+        key_path = Path(file_value).expanduser()
+        descriptor = open_private_input(key_path, label, 64 * 1024)
+        with os.fdopen(descriptor, encoding="utf-8") as handle:
+            return handle.read().strip()
+    return ""
+
+
+def subs_opensubtitles_jwt(config: dict, provider_name: str, provider: dict, *, force_refresh: bool = False, persist: bool = True) -> tuple[str | None, list[str]]:
+    auth = provider.get("auth") or {}
+    username = subs_read_private_secret_value(str(auth.get("usernameEnv") or "OPENSUBTITLES_USERNAME"), str(auth.get("usernameFile") or ""), "OpenSubtitles 用户名")
+    password = subs_read_private_secret_value(str(auth.get("passwordEnv") or "OPENSUBTITLES_PASSWORD"), str(auth.get("passwordFile") or ""), "OpenSubtitles 密码")
+    if not username or not password:
+        return None, []
+    token_path = subs_state_dir(config) / "auth-tokens.json"
+    cache_key = hashlib.sha256(f"{provider_name}|{username}".encode()).hexdigest()[:16]
+    if not force_refresh:
+        try:
+            cached = read_json(token_path, {}).get(cache_key, {})
+            saved_at = float(cached.get("savedAtEpoch", 0) or 0)
+            jwt_token = cached.get("token")
+            if jwt_token and time.time() - saved_at < 20 * 3600 and cached.get("baseUrl") == provider.get("baseUrl"):
+                return jwt_token, [jwt_token, password]
+        except Exception:
+            pass
+    base_url = str(provider.get("baseUrl") or "").rstrip("/")
+    if not base_url:
+        return None, []
+    # Login endpoint goes through subs_http_request (allowPrivate respected, challenge circuit breaking respected).
+    allow_private = bool(provider.get("allowPrivate", False)) or os.environ.get("MEDIA_DOWNLOADER_SUBS_ALLOW_PRIVATE") == "1"
+    headers, _secrets = subs_provider_headers(provider)
+    headers["Content-Type"] = "application/json"
+    request_url = f"{base_url}/login"
+    subs_provider_precheck(config, provider_name, provider, persist=persist)
+    req = urllib.request.Request(request_url, data=json.dumps({"username": username, "password": password}).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with http_open(req, timeout=20, allow_private=allow_private) as response:
+            body = read_response(response, 2 * 1024 * 1024, provider_name)
+            ctype = response.headers.get("Content-Type", "")
+            if subs_detect_challenge(200, ctype, body) or "json" not in ctype.casefold():
+                raise SubsChallengeError("opensubtitles_login_non_json")
+            payload = json.loads(body.decode("utf-8"))
+            token = payload.get("token") if isinstance(payload, dict) else None
+    except urllib.error.HTTPError as exc:
+        raw_err = exc.read(32768)
+        if subs_detect_challenge(exc.code, exc.headers.get("Content-Type", "") if exc.headers else "", raw_err):
+            raise SubsChallengeError(f"opensubtitles_login_http_{exc.code}") from exc
+        raise RuntimeError(f"OpenSubtitles 登录失败 HTTP {exc.code}") from exc
+    if not token or not isinstance(token, str):
+        raise RuntimeError("OpenSubtitles 登录响应未包含 token")
+    if persist:
+        try:
+            with json_lock(token_path):
+                all_tokens = read_json(token_path, {})
+                all_tokens[cache_key] = {"token": token, "savedAtEpoch": time.time(), "baseUrl": provider.get("baseUrl")}
+                atomic_json(token_path, all_tokens, private=True)
+        except OSError:
+            pass
+    return token, [token, password]
 
 
 def subs_detect_challenge(status_code: int, content_type: str, body: bytes) -> str | None:
@@ -4752,10 +4924,25 @@ def subs_http_request(config: dict, name: str, provider: dict, url: str, *, meth
     final_url = url
     if auth.get("type") == "token_param":
         env_name = str(auth.get("apiKeyEnv") or auth.get("tokenEnv") or "")
-        token = os.environ.get(env_name, "")
+        token = subs_read_private_secret_value(env_name, str(auth.get("apiKeyFile") or auth.get("filePath") or ""), f"provider {name} token")
         param_name = str(auth.get("tokenParam") or "token")
         separator = "&" if "?" in final_url else "?"
         final_url = f"{final_url}{separator}{urllib.parse.urlencode({param_name: token})}"
+        if token and token not in secrets:
+            secrets.append(token)
+    if provider.get("apiFlavor") == "opensubtitles":
+        try:
+            jwt_token, jwt_secrets = subs_opensubtitles_jwt(config, name, provider, persist=persist)
+            if jwt_token and "Authorization" not in headers:
+                headers["Authorization"] = f"Bearer {jwt_token}"
+            for s in jwt_secrets:
+                if s not in secrets:
+                    secrets.append(s)
+        except SubsChallengeError:
+            raise
+        except RuntimeError:
+            # Fall back to unauthenticated (API-Key only) request if optional account login fails transiently.
+            pass
     subs_provider_precheck(config, name, provider, persist=persist)
 
     def mark_request(record: dict) -> None:
@@ -4911,30 +5098,77 @@ def subs_extract_payload(raw: bytes, suffix: str, staging: Path) -> list[tuple[s
     return results
 
 
-def subs_convert_opencc(text: str) -> tuple[str, str | None]:
-    try:
-        import opencc  # type: ignore[import-not-found]
+_OPENCC_BACKEND_CACHE: tuple[list[str], str] | None = None
+_OPENCC_PYTHON_SNIPPET = (
+    "import sys\n"
+    "try:\n"
+    "    import opencc\n"
+    "except Exception:\n"
+    "    sys.exit(3)\n"
+    "c = opencc.OpenCC('tw2sp')\n"
+    "sys.stdout.write(c.convert(sys.stdin.read()))\n"
+)
 
-        converter = opencc.OpenCC("tw2sp")
-        return converter.convert(text), None
-    except Exception:
-        pass
-    binary = shutil.which("opencc")
-    if not binary:
+
+def subs_opencc_backend(settings: dict | None = None) -> tuple[list[str], str] | None:
+    global _OPENCC_BACKEND_CACHE
+    if _OPENCC_BACKEND_CACHE is not None:
+        return _OPENCC_BACKEND_CACHE
+    settings = settings or {}
+    explicit = str(settings.get("openccPath") or os.environ.get("MEDIA_DOWNLOADER_OPENCC") or "").strip()
+    cli_candidates = []
+    py_candidates = []
+    if explicit:
+        base_name = Path(explicit).name.casefold()
+        if base_name in {"python", "python3"} or base_name.startswith("python3."):
+            py_candidates.append(explicit)
+        else:
+            cli_candidates.append(explicit)
+    cli_in_path = shutil.which("opencc")
+    if cli_in_path:
+        cli_candidates.append(cli_in_path)
+    py_candidates.append(sys.executable)
+    # Probe common virtualenvs (e.g. OpenClaw workspace venv, user-level .venv).
+    home = Path.home()
+    for candidate_py in (
+        home / ".venv" / "bin" / "python",
+        home / ".venv" / "bin" / "python3",
+        home / "clawd" / ".venv" / "bin" / "python",
+        home / "clawd" / ".venv" / "bin" / "python3",
+        home / ".openclaw" / ".venv" / "bin" / "python",
+        home / ".local" / "bin" / "python3",
+    ):
+        if candidate_py.is_file() and os.access(candidate_py, os.X_OK):
+            py_candidates.append(str(candidate_py))
+    for cli in cli_candidates:
+        if Path(cli).is_file() and os.access(cli, os.X_OK):
+            probe = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=10, check=False)
+            if probe.returncode == 0:
+                _OPENCC_BACKEND_CACHE = ([cli, "-c", "tw2sp"], "cli")
+                return _OPENCC_BACKEND_CACHE
+    for py_bin in py_candidates:
+        if not py_bin or not Path(py_bin).is_file() or not os.access(py_bin, os.X_OK):
+            continue
+        probe = subprocess.run([py_bin, "-c", _OPENCC_PYTHON_SNIPPET], input="繁體測試", capture_output=True, text=True, timeout=15, check=False)
+        if probe.returncode == 0 and probe.stdout:
+            _OPENCC_BACKEND_CACHE = ([py_bin, "-c", _OPENCC_PYTHON_SNIPPET], f"python:{Path(py_bin).parent.parent.name}")
+            return _OPENCC_BACKEND_CACHE
+    return None
+
+
+def subs_convert_opencc(text: str, settings: dict | None = None) -> tuple[str, str | None]:
+    backend = subs_opencc_backend(settings)
+    if not backend:
         return text, "opencc_missing"
-    result = subprocess.run([binary, "-c", "tw2sp"], input=text, capture_output=True, text=True, timeout=60, check=False)
-    if result.returncode != 0 or not result.stdout.strip():
+    command, _kind = backend
+    result = subprocess.run(command, input=text, capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode != 0:
         return text, "opencc_failed"
     return result.stdout, None
 
 
-def subs_opencc_available() -> bool:
-    try:
-        import opencc  # type: ignore[import-not-found]  # noqa: F401
-
-        return True
-    except Exception:
-        return bool(shutil.which("opencc"))
+def subs_opencc_available(settings: dict | None = None) -> bool:
+    return subs_opencc_backend(settings) is not None
 
 
 def subs_moviehash(path: Path) -> tuple[str, int]:
@@ -5336,19 +5570,16 @@ def subs_language_tag(settings: dict, *, secondary: bool = False, is_tw: bool = 
     if secondary:
         return str(settings.get("secondaryLanguageTag") or "zh-Hans")
     style = str(settings.get("languageTagStyle") or "zh")
-    profile = str(settings.get("playerProfile") or "plex")
     if is_tw and style == "zh":
-        return "zh-TW"
-    if profile in {"infuse", "plex"} and style == "chi":
-        # Both Plex and Infuse accept ISO 639-2 in subtitle tags; zh is also widely accepted.
-        return "zh" if profile == "plex" else "zh"
-    return style
+        return "zh"
+    # Normalize supported aliases to canonical player language codes; never emit nonstandard tags.
+    canonical_map = {"zh": "zh", "zho": "zh", "chi": "zh", "zh-cn": "zh-CN", "zh-tw": "zh-TW"}
+    return canonical_map.get(style.casefold(), "zh")
 
 
 def subs_existing_decision(config: dict, video_path: Path, inventory: dict, settings: dict, work_dir: Path, *, output_video: Path | None = None) -> dict:
     classified = subs_classify_inventory(inventory)
-    info = ffprobe(video_path) if video_path.is_file() else {"duration": 0.0}
-    duration = float(info.get("duration") or 0.0)
+    duration = float(inventory.get("durationSeconds") or 0.0)
     reference_cues: list[dict] = []
     for ref in classified["englishRefs"][:2]:
         if ref["source"] == "sidecar":
@@ -5378,7 +5609,6 @@ def subs_existing_decision(config: dict, video_path: Path, inventory: dict, sett
         ok, detail = evaluate_existing(entry)
         if ok:
             complete_tw.append((entry, detail))
-    duration = duration or float(inventory.get("durationSeconds") or 0.0)
     # Also check existing simplified ASS sidecars that match the primary output tag (for MT upgrade and idempotency).
     target_video = output_video or video_path
     primary_tag = subs_language_tag(settings)
@@ -5399,7 +5629,7 @@ def subs_needs_download(decision: dict, settings: dict, allow_upgrade: bool, tar
         return False
     if decision["completeSimplified"]:
         return False
-    if decision["completeTw"] and settings.get("acceptZhTw", True) and subs_opencc_available():
+    if decision["completeTw"] and settings.get("acceptZhTw", True) and subs_opencc_available(settings):
         return False
     return True
 
@@ -5506,10 +5736,10 @@ def subs_prepare_cue_set(
             variant = "zh-TW"
     is_tw = variant == "zh-TW"
     if is_tw:
-        if settings.get("acceptZhTw", True) and subs_opencc_available():
+        if settings.get("acceptZhTw", True) and subs_opencc_available(settings):
             new_cues = []
             for cue in cues:
-                converted, warning = subs_convert_opencc(str(cue["text"]))
+                converted, warning = subs_convert_opencc(str(cue["text"]), settings)
                 if warning:
                     conversion_warning = warning
                 new_cues.append({**cue, "text": converted})
@@ -5861,8 +6091,8 @@ def subs_process_video(
         work_for_cues = Path(tempfile.mkdtemp(prefix="cues-", dir=staging))
         prior_manifest = subs_manifest_read(config).get(str(resolved_video.resolve())) or {}
         prior_is_mt = prior_manifest.get("machineTranslated") is True
-        inventory = track_inventory(resolved_video)
-        decision = subs_existing_decision(settings_and_config(config), resolved_video, inventory, settings, work_for_cues, output_video=target_video)
+        inventory = subs_inventory_cached(config, resolved_video)
+        decision = subs_existing_decision(config, resolved_video, inventory, settings, work_for_cues, output_video=target_video)
         title = (metadata or {}).get("title") or resolved_video.stem
         ids = (metadata or {}).get("ids") or {}
         tmdb_id = ids.get("tmdb")
@@ -5912,13 +6142,13 @@ def subs_process_video(
             if best_non_mt is None and allow_mt and settings.get("ocrMode", "auto") != "off":
                 hard_info = subs_hard_sub_check(config, resolved_video, decision["duration"], settings, staging, should_try=True)
                 if hard_info["hardSubDetected"] and not force_subs:
-                    base_record.update({"action": "skipped_existing", "hardSubCheck": hard_info["hardSubCheck"], "hardSubDetected": True})
+                    base_record.update({"action": "dry_run" if dry_run else "skipped_existing", "plannedAction": "skipped_existing", "skipReason": "hard_subtitle_detected", "hardSubCheck": hard_info["hardSubCheck"], "hardSubDetected": True})
                     if not dry_run:
                         subs_manifest_upsert(config, resolved_video, base_record)
                         subs_manual_upsert(config, resolved_video, None)
                     return base_record
                 if hard_info.get("assumeHardSub") and not force_subs:
-                    base_record.update({"action": "skipped_existing", "hardSubCheck": hard_info["hardSubCheck"], "hardSubDetected": False, "note": "assumed_hard_sub_per_config"})
+                    base_record.update({"action": "dry_run" if dry_run else "skipped_existing", "plannedAction": "skipped_existing", "skipReason": "assumed_hard_sub_per_config", "hardSubCheck": hard_info["hardSubCheck"], "hardSubDetected": False})
                     if not dry_run:
                         subs_manifest_upsert(config, resolved_video, base_record)
                     return base_record
@@ -5928,7 +6158,8 @@ def subs_process_video(
         non_mt_candidates = [item for item in candidates if not item["isMt"]]
         if decision["completeSimplified"] and not force_subs and not (allow_upgrade and prior_is_mt):
             base_record.update({
-                "action": "skipped_existing", "provider": "existing",
+                "action": "dry_run" if dry_run else "skipped_existing", "plannedAction": "skipped_existing",
+                "provider": "existing", "skipReason": "existing_complete_simplified_text_subtitle",
                 "machineTranslated": False, "reason": "existing_complete_simplified_text_subtitle",
             })
             if hard_info:
@@ -5937,9 +6168,10 @@ def subs_process_video(
                 subs_manifest_upsert(config, resolved_video, base_record)
                 subs_manual_upsert(config, resolved_video, None)
             return base_record
-        if decision["completeTw"] and settings.get("acceptZhTw", True) and subs_opencc_available() and not non_mt_candidates and not force_subs and not (allow_upgrade and prior_is_mt):
+        if decision["completeTw"] and settings.get("acceptZhTw", True) and subs_opencc_available(settings) and not non_mt_candidates and not force_subs and not (allow_upgrade and prior_is_mt):
             base_record.update({
-                "action": "skipped_existing", "provider": "existing",
+                "action": "dry_run" if dry_run else "skipped_existing", "plannedAction": "skipped_existing",
+                "provider": "existing", "skipReason": "existing_complete_zh_tw_text_subtitle",
                 "machineTranslated": False, "variant": "zh-TW", "reason": "existing_complete_zh_tw_text_subtitle",
             })
             if not dry_run:
@@ -5967,9 +6199,10 @@ def subs_process_video(
                     raise
                 message = subs_redact_secrets(str(exc))[:240]
                 base_record.update({
-                    "action": "dry_run" if dry_run else "skipped_existing",
+                    "action": "dry_run" if dry_run else "skipped_existing", "plannedAction": "skipped_existing",
                     "conflict": message,
                     "reason": "no_clobber_conflict",
+                    "skipReason": "no_clobber_conflict",
                     "attempts": attempts[:30],
                 })
                 if not dry_run:
@@ -5997,12 +6230,17 @@ def subs_process_video(
             "dropInDir": str(subs_drop_in_dir(config, settings)),
         }
         reason_codes = ",".join(sorted({str(item.get("status")) for item in attempts if item.get("status") != "candidate_ok"})) or "no_provider_result"
-        base_record.update({
-            "action": "dry_run" if dry_run else ("manual_required" if not existing_primary.exists() else "skipped_existing"),
-            "manualRequiredReason": reason_codes,
-            "attempts": attempts[:30],
-            "manualRequired": manual_entry if not existing_primary.exists() else None,
-        })
+        needs_manual = not existing_primary.exists()
+        base_record["action"] = "dry_run" if dry_run else ("manual_required" if needs_manual else "skipped_existing")
+        base_record["plannedAction"] = "manual_required" if needs_manual else "skipped_existing"
+        base_record["attempts"] = attempts[:30]
+        if needs_manual:
+            base_record["manualRequiredReason"] = reason_codes
+            base_record["manualRequired"] = manual_entry
+        else:
+            base_record["skipReason"] = "existing_sidecar_present" if attempts else "already_satisfied"
+            base_record.pop("manualRequiredReason", None)
+            base_record.pop("manualRequired", None)
         if hard_info:
             base_record.update(hard_info)
         if not dry_run:
@@ -6038,10 +6276,12 @@ def subs_selected_videos(path: Path, args) -> list[Path]:
 
 
 def command_subs(args) -> int:
+    global _SUBS_CACHE_READONLY
     config = load_config()
     providers_filter = [part.strip() for part in args.sub_providers.split(",") if part.strip()] if args.sub_providers else None
     exclude = {part.strip() for part in args.sub_exclude.split(",") if part.strip()} if args.sub_exclude else set()
     dry_run = bool(args.dry_run)
+    _SUBS_CACHE_READONLY = dry_run
     offline = bool(args.offline or os.environ.get("MEDIA_DOWNLOADER_OFFLINE") == "1")
     metadata = metadata_from_file(args.metadata) if getattr(args, "metadata", None) else {}
     if args.sweep:
@@ -6076,8 +6316,9 @@ def command_subs(args) -> int:
         videos = subs_selected_videos(root, args)
         title = args.title
 
-    results = []
-    for video in videos:
+    concurrency = max(1, min(4, int(getattr(args, "concurrency", 1) or 1)))
+    # Reuse one downloaded season pack from cache: prefetch episodes in parallel only after cache pass if needed.
+    def process_one(video: Path) -> dict:
         result = subs_process_video(
             config, video, media_type=args.media_type, default_season=args.season if args.season is not None else 1,
             episode_offset=args.episode_offset, metadata=metadata,
@@ -6086,7 +6327,13 @@ def command_subs(args) -> int:
             allow_upgrade_override=True if args.allow_upgrade_from_mt else None,
             force_subs=bool(args.force_subs), dry_run=dry_run, offline=offline,
         )
-        results.append(result)
+        return result
+
+    if concurrency > 1 and len(videos) > 1 and not dry_run:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+            results = list(executor.map(process_one, videos))
+    else:
+        results = [process_one(video) for video in videos]
     payload = {
         "version": VERSION,
         "dryRun": dry_run,
@@ -6837,10 +7084,18 @@ def command_doctor(args) -> int:
     enabled_subs_providers = [name for name, item in (subs_cfg.get("providers") or {}).items() if isinstance(item, dict) and item.get("enabled")]
     subs_missing_optional = []
     for tool_name in ("opencc", "tesseract", "alass", "ffsubsync"):
-        location = shutil.which(tool_name)
+        if tool_name == "opencc":
+            opencc_backend = subs_opencc_backend(subs_cfg)
+            location = opencc_backend[0][0] if opencc_backend else None
+        else:
+            location = shutil.which(tool_name)
         if not location:
             subs_missing_optional.append(tool_name)
-        checks.append({"name": f"subs:tool:{tool_name}", "status": "ok" if location else "optional-missing", "path": redacted_path(location)})
+        detail = f"opencc backend ({opencc_backend[1]})" if tool_name == "opencc" and opencc_backend else None
+        item = {"name": f"subs:tool:{tool_name}", "status": "ok" if location else "optional-missing", "path": redacted_path(location)}
+        if detail:
+            item["detail"] = detail
+        checks.append(item)
     checks.append({
         "name": "subs",
         "status": "ok" if subs_cfg.get("enabled") and enabled_subs_providers else ("optional-missing" if subs_cfg.get("enabled") else "disabled"),
@@ -7033,6 +7288,7 @@ def parser() -> argparse.ArgumentParser:
     subs_parser.add_argument("--metadata", help="Metadata JSON path supplying title/ids")
     subs_parser.add_argument("--dry-run", action="store_true", help="Return planned actions without writing subtitle files or state")
     subs_parser.add_argument("--offline", action="store_true")
+    subs_parser.add_argument("--concurrency", type=int, default=1, help="Parallel workers for folder/sweep runs (1-4; rate limits still apply per provider)")
     subs_parser.set_defaults(handler=command_subs, media_type="tv")
     for name in ("ingest", "resume", "download"):
         add_pipeline_arguments(commands.add_parser(name, help="Acquire, transcode, organize, and archive/deliver"), source_required=False)

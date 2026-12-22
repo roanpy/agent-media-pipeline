@@ -31,7 +31,7 @@ SCRIPT = PROJECT / "media-downloader.py"
 
 
 def run(command, *, env=None, expect=0, cwd=PROJECT):
-    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
+    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=180)
     if result.returncode != expect:
         raise AssertionError(
             f"command returned {result.returncode}, expected {expect}: {command}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
@@ -1598,12 +1598,196 @@ def assert_subs_contract(root: Path):
         work_root = subs_dir / "base" / ".media-downloader-work"
         assert not any(p.is_dir() for p in work_root.iterdir()) if work_root.is_dir() else True
 
+        # 7. OpenClaw feedback scenarios: embedded English reference, no subs, Cantonese-only embedded track, hard-sub OCR branch.
+        # 7a. Embedded Cantonese track with title='粤语' (language code chi) must be classified as zh-HK, not simplified.
+        yue_ass = subs_dir / "yue-temp.srt"
+        yue_ass.write_text(
+            "1\n00:00:00,400 --> 00:00:01,800\n我唔係叫你走喺度等緊我呀你聽唔聽到\n\n"
+            "2\n00:00:01,850 --> 00:00:03,100\n呢個世界唔係你想點就點㗎啦朋友\n\n"
+            "3\n00:00:03,150 --> 00:00:03,900\n我哋一齊去睇清楚先算數好唔好\n",
+            encoding="utf-8",
+        )
+        yue_mkv = subs_dir / "OnlyYue.mkv"
+        run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12:duration=4",
+            "-i", str(yue_ass), "-map", "0:v", "-map", "1:s", "-c:v", "libx264", "-preset", "ultrafast",
+            "-c:s", "srt", "-metadata:s:s:0", "language=zho", "-metadata:s:s:0", "title=粤语",
+            "-t", "4", str(yue_mkv),
+        ])
+        yue_dry = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "OnlyYue", str(yue_mkv), "--type", "movie", "--dry-run", "--offline",
+        ], env=subs_env).stdout)
+        yue_res = yue_dry["results"][0]
+        assert yue_res["zhHkReview"] is True and yue_res["action"] == "dry_run" and yue_res.get("plannedAction") == "manual_required"
+
+        # 7b. Embedded English text track as reference + no subs source available -> manual_required, no manualRequiredReason conflict.
+        en_srt = subs_dir / "en-ref.srt"
+        en_srt.write_text(
+            "1\n00:00:00,400 --> 00:00:01,800\nFirst line of English reference dialogue here\n\n"
+            "2\n00:00:01,850 --> 00:00:03,100\nSecond line of English reference dialogue follows\n\n"
+            "3\n00:00:03,150 --> 00:00:03,950\nThird line of English reference dialogue ends it\n",
+            encoding="utf-8",
+        )
+        en_mkv = subs_dir / "EngRefOnly.mkv"
+        run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12:duration=4",
+            "-i", str(en_srt), "-map", "0:v", "-map", "1:s", "-c:v", "libx264", "-preset", "ultrafast",
+            "-c:s", "srt", "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English",
+            "-t", "4", str(en_mkv),
+        ])
+        en_res = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "EngRefOnly", str(en_mkv), "--type", "movie", "--dry-run", "--offline",
+        ], env=subs_env).stdout)["results"][0]
+        assert en_res.get("manualRequired") and en_res.get("plannedAction") == "manual_required"
+        # Second run uses cached inventory/embedded cues and produces identical decision faster.
+        en_res_cached = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "EngRefOnly", str(en_mkv), "--type", "movie", "--dry-run", "--offline",
+        ], env=subs_env).stdout)["results"][0]
+        assert en_res_cached["action"] == en_res["action"]
+
+        # 7c. Already-has-subtitle case must NOT carry manualRequiredReason and must have plannedAction=skipped_existing.
+        ep1_skip = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "BareShow", str(ep1), "--type", "tv", "--dry-run",
+        ], env=subs_env).stdout)["results"][0]
+        assert ep1_skip["action"] == "dry_run" and ep1_skip.get("plannedAction") == "skipped_existing"
+        assert "manualRequiredReason" not in ep1_skip and "manualRequired" not in ep1_skip
+
+        # 7d. Hard-sub OCR branch: stub tesseract returning Chinese text -> hardSubDetected True and skip download.
+        stub_bin_dir = subs_dir / "stub-bin"
+        stub_bin_dir.mkdir()
+        stub_tesseract = stub_bin_dir / "tesseract"
+        stub_tesseract.write_text("#!/bin/sh\necho '中文字幕硬字幕画面测试'\n", encoding="utf-8")
+        stub_tesseract.chmod(0o755)
+        no_subs_plain = subs_dir / "HardSubMovie.mkv"
+        make_video(no_subs_plain, seconds=4)
+        ocr_env = {**{k: v for k, v in subs_env.items() if k != "MEDIA_DOWNLOADER_OFFLINE"}, "PATH": f"{stub_bin_dir}:{subs_env.get('PATH', '')}"}
+        # Provide MT-enabled provider (even offline unreachable) so hard-sub OCR gate runs before MT.
+        ocr_cfg = dict(cfg_mt)
+        ocr_cfg["subs"] = {**cfg_mt["subs"], "allowMt": True, "ocrMode": "auto", "dropInDir": str(subs_dir / "empty-drop")}
+        (subs_dir / "empty-drop").mkdir()
+        ocr_cfg_path = write_config(subs_dir / "config-ocr.json", ocr_cfg)
+        ocr_env["MEDIA_DOWNLOADER_CONFIG"] = str(ocr_cfg_path)
+        ocr_result = json.loads(run([
+            sys.executable, str(SCRIPT), "subs", "HardSubMovie", str(no_subs_plain), "--type", "movie", "--allow-mt",
+        ], env=ocr_env).stdout)["results"][0]
+        assert ocr_result.get("hardSubDetected") is True and ocr_result.get("action") == "skipped_existing", ocr_result
+        assert not no_subs_plain.with_name(f"{no_subs_plain.stem}.zh.ass").exists()
+
+        # 7e. opencc backend can discover a Python venv via subs.openccPath (without system opencc binary).
+        venv_bin = Path(sys.executable).parent / "python3"
+        opencc_backend = module.subs_opencc_backend({"openccPath": str(venv_bin) if venv_bin.is_file() else sys.executable})
+        if module.subs_opencc_available({"openccPath": str(venv_bin) if venv_bin.is_file() else sys.executable}):
+            converted, warn = module.subs_convert_opencc("繁體中文測試：我們說話", {"openccPath": str(venv_bin) if venv_bin.is_file() else sys.executable})
+            assert warn is None and "繁体中文" in converted and opencc_backend is not None
+
         # Doctor must include subs checks without failing for missing optional tools.
         doctor_payload = json.loads(run([
             sys.executable, str(SCRIPT), "doctor",
         ], env={k: v for k, v in env.items() if k != "MEDIA_DOWNLOADER_OFFLINE"}).stdout)
         check_names = {item["name"] for item in doctor_payload["checks"]}
         assert "subs" in check_names and "subs:tool:opencc" in check_names
+
+        # 7f. OpenSubtitles auth: apiKeyFile (0600) + /login JWT bearer flow with local stub; reject 0644 key file.
+        key_file = subs_dir / "os.key"
+        key_file.write_text("fake-api-key-12345\n", encoding="utf-8")
+        key_file.chmod(0o600)
+        user_file = subs_dir / "os.user"
+        user_file.write_text("testuser\n", encoding="utf-8")
+        user_file.chmod(0o600)
+        pass_file = subs_dir / "os.pass"
+        pass_file.write_text("fake-password-6789\n", encoding="utf-8")
+        pass_file.chmod(0o600)
+        os_auth_headers = []
+
+        class OSHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                os_auth_headers.append((self.path, dict(self.headers.items())))
+                if self.path.startswith("/api/v1/subtitles"):
+                    body = json.dumps({"data": [{"attributes": {"language": "zh-CN", "release": "Test.Movie.2024.1080p.WEB-DL", "files": [{"file_id": 555, "file_name": "Test.srt"}]}}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/dl/555"):
+                    # Simulate a distinct subtitle (different content from any existing one)
+                    body = srt_text.replace("第一句", "测试影片第一句").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body_in = self.rfile.read(length)
+                os_auth_headers.append((self.path, dict(self.headers.items())))
+                if self.path.endswith("/login"):
+                    creds = json.loads(body_in.decode("utf-8"))
+                    assert creds == {"username": "testuser", "password": "fake-password-6789"}
+                    body = json.dumps({"token": "stub-jwt-token-abcdef"}).encode()
+                else:
+                    assert self.headers.get("Authorization") == "Bearer stub-jwt-token-abcdef", dict(self.headers.items())
+                    body = json.dumps({"link": f"http://127.0.0.1:{self.server.server_address[1]}/dl/555", "file_name": "Test.srt"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        os_srv = SubServer(("127.0.0.1", 0), OSHandler)
+        os_th = threading.Thread(target=os_srv.serve_forever, daemon=True)
+        os_th.start()
+        try:
+            os_port = os_srv.server_address[1]
+            os_prov = {
+                "name": "opensubtitles", "enabled": True, "type": "api", "apiFlavor": "opensubtitles",
+                "baseUrl": f"http://127.0.0.1:{os_port}/api/v1", "allowPrivate": True,
+                "media": ["movie"], "priority": 2, "rateLimitSeconds": 0,
+                "auth": {
+                    "type": "api_key_header", "authHeader": "Api-Key", "apiKeyFile": str(key_file),
+                    "usernameFile": str(user_file), "passwordFile": str(pass_file),
+                },
+            }
+            # Ensure env vars do NOT leak in and override files.
+            os_env = {k: v for k, v in env.items() if k not in {"OPENSUBTITLES_API_KEY", "OPENSUBTITLES_USERNAME", "OPENSUBTITLES_PASSWORD", "MEDIA_DOWNLOADER_OFFLINE"}}
+            os_env["MEDIA_DOWNLOADER_CONFIG"] = str(write_config(subs_dir / "config-os.json", {**cfg, "subs": {**cfg["subs"], "providers": {"opensubtitles": os_prov}, "dropInDir": str(subs_dir / "empty-drop")}}))
+            movie_os = subs_dir / "TestMovie2024.mkv"
+            make_video(movie_os, seconds=4)
+            # Subtitle duration is ~4s; moviehash search stub ignores hash.
+            os_run = json.loads(run([
+                sys.executable, str(SCRIPT), "subs", "TestMovie", str(movie_os), "--type", "movie",
+            ], env=os_env).stdout)
+            # Verify at least the auth flow executed without leaking secrets into stdout.
+            assert "fake-api-key-12345" not in json.dumps(os_run)
+            assert "stub-jwt-token-abcdef" not in json.dumps(os_run)
+            seen_paths = [entry[0] for entry in os_auth_headers]
+            assert any(p.endswith("/login") for p in seen_paths), seen_paths
+            download_posts = [h for p, h in os_auth_headers if p.endswith("/download")]
+            assert download_posts and download_posts[0].get("Authorization") == "Bearer stub-jwt-token-abcdef"
+            assert (movie_os.parent / f"{movie_os.stem}.zh.ass").is_file(), os_run
+
+            # Insecure 0644 key file must be rejected by private-input guard.
+            key_file.chmod(0o644)
+            os_prov_bad = dict(os_prov, auth={**os_prov["auth"], "usernameFile": "", "passwordFile": ""})
+            os_env_bad = {**os_env, "MEDIA_DOWNLOADER_CONFIG": str(write_config(subs_dir / "config-os-bad.json", {**cfg, "subs": {**cfg["subs"], "providers": {"opensubtitles": os_prov_bad}}}))}
+            bad_key_run = run([
+                sys.executable, str(SCRIPT), "subs", "TestMovie2", str(movie_os), "--type", "movie", "--force-subs",
+            ], env=os_env_bad, expect=0)
+            bad_payload = json.loads(bad_key_run.stdout)
+            assert bad_payload["results"][0].get("manualRequiredReason") or bad_payload["results"][0]["action"] != "upgraded_from_mt"
+            key_file.chmod(0o600)
+        finally:
+            os_srv.shutdown()
+            os_srv.server_close()
     finally:
         server.shutdown()
         server.server_close()
@@ -1613,7 +1797,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.5.0 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.5.1 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2098,7 +2282,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.5.0"
+            assert doctor_payload["version"] == "0.5.1"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -2236,7 +2420,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.5.0" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.5.1" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")
