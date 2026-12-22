@@ -1487,7 +1487,14 @@ def assert_subs_contract(root: Path):
         dry_payload = json.loads(dry_res.stdout)
         assert dry_payload["results"][0]["action"] == "dry_run" and dry_payload["results"][0]["manualRequiredReason"]
         after_listing = sorted(str(p.relative_to(subs_dir)) for p in subs_dir.rglob("*"))
-        assert before_listing == after_listing, (before_listing, after_listing)
+        added_paths = sorted(set(after_listing) - set(before_listing))
+        # Dry-run may populate private read-performance caches under stateDir/subs/, never media files, manifests, or provider quota state.
+        allowed_cache = (state_dir / "subs").resolve()
+        for added_rel in added_paths:
+            added_p = (subs_dir / added_rel).resolve()
+            assert added_p == allowed_cache or added_p.is_relative_to(allowed_cache), ("unexpected dry-run write", added_rel)
+        assert not (state_dir / "subs" / "manifest.json").exists()
+        assert not (state_dir / "subs" / "manual-required.json").exists()
         # Dry-run still skips circuit-breaking persistent state? It must not write persistent state:
         assert not (state_dir / "subs" / "provider-state.json").exists()
 
@@ -1688,6 +1695,51 @@ def assert_subs_contract(root: Path):
         ], env={k: v for k, v in env.items() if k != "MEDIA_DOWNLOADER_OFFLINE"}).stdout)
         check_names = {item["name"] for item in doctor_payload["checks"]}
         assert "subs" in check_names and "subs:tool:opencc" in check_names
+
+        # Verify embedded cue extraction cache returns cached text on second call without invoking ffmpeg.
+        cache_test_source = subs_dir / "CacheTarget.mkv"
+        shutil.copy2(ep1, cache_test_source)
+        module._SUBS_TLS.state_dir = str(subs_dir / "cue-cache-state")
+        module._SUBS_TLS.readonly = False
+        try:
+            cst = cache_test_source.stat()
+            ckey = f"test-key-{cst.st_size}"
+            sample_text = "1\n00:00:00,100 --> 00:00:01,000\n缓存测试\n"
+            module.subs_probe_cache_put(cst, ckey, sample_text)
+            assert module.subs_probe_cache_get(cst, ckey) == sample_text
+            # Negative cache also recorded without touching readonly.
+            module.subs_negative_cache_put(cst, "neg-test")
+            assert module.subs_negative_cache_is_fresh(cst, "neg-test") is True
+        finally:
+            module._SUBS_TLS.state_dir = None
+            module._SUBS_TLS.readonly = False
+
+        # Prefer/reject release keyword filtering in candidates sort logic:
+        dummy_target = {"title": "T", "mediaType": "movie", "features": module.subs_release_features("T.mkv")}
+        fake_raw = [
+            {"providerKind": "opensubtitles", "kind": "opensubtitles", "fileId": 1, "language": "zh-CN", "releaseName": "Fake.Asylum.2026.zh-CN", "name": "a"},
+            {"providerKind": "opensubtitles", "kind": "opensubtitles", "fileId": 2, "language": "zh-CN", "releaseName": "The.Odyssey.2026.1080p.WEB", "name": "b"},
+            {"providerKind": "opensubtitles", "kind": "opensubtitles", "fileId": 3, "language": "zh-CN", "releaseName": "Odyssey.2026.2160p.UHD.Remux", "name": "c"},
+        ]
+        # Direct call with prefer/reject using offline generic API mock (patch subs_search_opensubtitles):
+        orig_search_os = module.subs_search_opensubtitles
+        module.subs_search_opensubtitles = lambda *a, **kw: list(fake_raw)
+        try:
+            pref_cfg = {
+                "stateDir": str(root / "pref-state"),
+                "subs": {"providers": {"opensubtitles": {"enabled": True, "type": "api", "apiFlavor": "opensubtitles", "baseUrl": "https://example.invalid", "priority": 1, "media": ["movie"]}}},
+            }
+            _list, att_list = module.subs_collect_candidates(
+                pref_cfg, {**dummy_target, "decision": {}}, root,
+                providers_filter=None, exclude=set(), allow_mt=False, offline=False, persist=False,
+                prefer_release="2160p.UHD", reject_release="Asylum",
+            )
+            hits = [a for a in att_list if a.get("status") == "search_hit_dry_run"]
+            rejected = [a for a in att_list if a.get("status") == "skipped_reject_keyword"]
+            assert len(hits) == 2 and len(rejected) == 1, att_list
+            assert "2160p.UHD" in hits[0]["source"], hits
+        finally:
+            module.subs_search_opensubtitles = orig_search_os
 
         # 7f. OpenSubtitles auth: apiKeyFile (0600) + /login JWT bearer flow with local stub; reject 0644 key file.
         key_file = subs_dir / "os.key"
@@ -1901,7 +1953,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.5.2 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.5.3 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2386,7 +2438,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.5.2"
+            assert doctor_payload["version"] == "0.5.3"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -2524,7 +2576,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.5.2" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.5.3" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")

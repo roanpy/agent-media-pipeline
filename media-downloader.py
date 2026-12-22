@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -4878,14 +4878,17 @@ def subs_provider_headers(provider: dict) -> tuple[dict, list[str]]:
             secrets.append(pair.split("=", 1)[1])
     elif kind in {"api_key_header", "bearer_token", "token_param"}:
         env_name = str(auth.get("apiKeyEnv") or auth.get("tokenEnv") or "")
-        value = os.environ.get(env_name, "") if env_name else ""
-        if not value:
-            file_value = str(auth.get("apiKeyFile") or auth.get("filePath") or "").strip()
-            if file_value:
-                key_path = Path(file_value).expanduser()
-                descriptor = open_private_input(key_path, f"provider {provider.get('name', '')} 密钥文件", 64 * 1024)
-                with os.fdopen(descriptor, encoding="utf-8") as handle:
-                    value = handle.read().strip()
+        value = ""
+        file_value = str(auth.get("apiKeyFile") or auth.get("filePath") or "").strip()
+        if file_value:
+            key_path = Path(file_value).expanduser()
+            descriptor = open_private_input(key_path, f"provider {provider.get('name', '')} 密钥文件", 64 * 1024)
+            with os.fdopen(descriptor, encoding="utf-8") as handle:
+                value = handle.read().strip()
+        if not value and env_name:
+            value = os.environ.get(env_name, "").strip()
+        if not value and env_name:
+            value = subs_read_env_from_private_files(env_name)
         if not value:
             raise RuntimeError(f"缺少密钥（环境变量 {env_name or '<unset>'} 或 auth.apiKeyFile 0600 文件）")
         secrets.append(value)
@@ -4897,14 +4900,56 @@ def subs_provider_headers(provider: dict) -> tuple[dict, list[str]]:
 
 
 def subs_read_private_secret_value(env_name: str, file_value: str, label: str) -> str:
-    value = os.environ.get(env_name, "").strip() if env_name else ""
-    if value:
-        return value
+    value = ""
     if file_value:
         key_path = Path(file_value).expanduser()
         descriptor = open_private_input(key_path, label, 64 * 1024)
         with os.fdopen(descriptor, encoding="utf-8") as handle:
-            return handle.read().strip()
+            value = handle.read().strip()
+        if value:
+            return value
+    value = os.environ.get(env_name, "").strip() if env_name else ""
+    if not value and env_name:
+        value = subs_read_env_from_private_files(env_name)
+    return ""
+
+
+def subs_read_env_from_private_files(env_name: str) -> str:
+    """Read a single variable from private 0600 .env files for cron/daemon runs without shell env."""
+    if not env_name:
+        return ""
+    candidates: list[Path] = []
+    explicit = os.environ.get("MEDIA_DOWNLOADER_ENV_FILE", "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    home = Path.home()
+    candidates.extend([
+        home / ".openclaw" / ".env",
+        home / "clawd" / ".env",
+        home / ".config" / "agent-media-pipeline" / ".env",
+    ])
+    for candidate in candidates:
+        try:
+            st = candidate.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) & 0o077:
+            continue
+        try:
+            with open(candidate, encoding="utf-8", errors="ignore") as handle:
+                for raw_line in handle:
+                    line = raw_line.strip()
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+                    if not line.startswith(f"{env_name}="):
+                        continue
+                    value = line.split("=", 1)[1].strip()
+                    if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
+                        value = value[1:-1]
+                    if value:
+                        return value
+        except OSError:
+            continue
     return ""
 
 
@@ -5965,6 +6010,7 @@ def subs_select_provider_order(config: dict, media_type: str, providers_filter: 
 def subs_collect_candidates(
     config: dict, target: dict, staging: Path, *, providers_filter: list[str] | None, exclude: set[str],
     allow_mt: bool, offline: bool, max_candidates: int = 12, persist: bool = True,
+    prefer_release: str | None = None, reject_release: str | None = None,
 ) -> tuple[list[dict], list[dict]]:
     decision: dict = target["decision"]
     settings = subs_settings(config)
@@ -6046,6 +6092,25 @@ def subs_collect_candidates(
                 lang_rank = 0 if lang in {"zh-cn", "zh-hans"} and not item.get("hearingImpaired") else (1 if lang in {"zh", "zh-cn"} else 2)
                 return (lang_rank, idx)
             raw_candidates = [item for _idx, item in sorted(enumerate(raw_candidates), key=candidate_rank)]
+
+        if reject_release:
+            reject_tokens = [t.strip().casefold() for t in reject_release.split(",") if t.strip()]
+            filtered = []
+            for item in raw_candidates:
+                rel_lower = (item.get("releaseName") or item.get("name", "")).casefold()
+                if any(tok in rel_lower for tok in reject_tokens):
+                    attempts.append({"provider": provider_name, "source": item.get("releaseName") or item.get("name"), "status": "skipped_reject_keyword", "keyword": reject_release})
+                else:
+                    filtered.append(item)
+            raw_candidates = filtered
+        if prefer_release:
+            prefer_tokens = [t.strip().casefold() for t in prefer_release.split(",") if t.strip()]
+
+            def prefer_score(item: dict) -> int:
+                rel_lower = (item.get("releaseName") or item.get("name", "")).casefold()
+                return -sum(1 for tok in prefer_tokens if tok in rel_lower)
+
+            raw_candidates.sort(key=prefer_score)
 
         if not persist:
             # DRY-RUN: NEVER call download endpoints (they consume quota). Report free search hits only.
@@ -6252,6 +6317,7 @@ def subs_process_video(
     metadata: dict | None = None, providers_filter: list[str] | None = None, exclude: set[str] | None = None,
     allow_mt_override: bool | None = None, allow_upgrade_override: bool | None = None,
     force_subs: bool = False, dry_run: bool = False, offline: bool = False,
+    prefer_release: str | None = None, reject_release: str | None = None,
 ) -> dict:
     settings = subs_settings(config)
     if not dry_run:
@@ -6274,7 +6340,9 @@ def subs_process_video(
     prev_readonly = getattr(_SUBS_TLS, "readonly", False)
     prev_timeout = getattr(_SUBS_TLS, "extract_timeout", None)
     _SUBS_TLS.state_dir = str(subs_state_dir(config))
-    _SUBS_TLS.readonly = bool(dry_run)
+    # Subtitle probe caches are private performance caches under stateDir/subs/, never user media or task state.
+    # Allowing dry-run to populate them avoids re-scanning 10 GB NAS files 3 times while keeping media/manifest/quota writes at zero.
+    _SUBS_TLS.readonly = False
     _SUBS_TLS.extract_timeout = float(settings.get("probeTimeoutSeconds", 45.0))
 
     target_video = target_video or resolved_video
@@ -6330,6 +6398,7 @@ def subs_process_video(
             candidates, attempts = subs_collect_candidates(
                 config, target, staging, providers_filter=providers_filter, exclude=exclude or set(),
                 allow_mt=allow_mt, offline=offline, persist=not dry_run,
+                prefer_release=prefer_release, reject_release=reject_release,
             )
             best_non_mt = next((item for item in candidates if not item["isMt"]), None)
             if best_non_mt is None and allow_mt and settings.get("ocrMode", "auto") != "off":
@@ -6522,6 +6591,7 @@ def command_subs(args) -> int:
             allow_mt_override=True if args.allow_mt else None,
             allow_upgrade_override=True if args.allow_upgrade_from_mt else None,
             force_subs=bool(args.force_subs), dry_run=dry_run, offline=offline,
+            prefer_release=getattr(args, "prefer_release", None), reject_release=getattr(args, "reject_release", None),
         )
         return result
 
@@ -7480,6 +7550,8 @@ def parser() -> argparse.ArgumentParser:
     subs_parser.add_argument("--allow-mt", action="store_true", help="Allow machine-translated subtitle fallback")
     subs_parser.add_argument("--allow-upgrade-from-mt", action="store_true", help="Upgrade subtitles previously recorded as MT")
     subs_parser.add_argument("--force-subs", action="store_true", help="Search even when a complete Chinese subtitle already exists (noClobber still applies)")
+    subs_parser.add_argument("--prefer-release", help="Prioritize candidates containing these comma-separated release keywords (e.g. 2160p.UHD,Remux)")
+    subs_parser.add_argument("--reject-release", help="Skip candidates containing these comma-separated release keywords (e.g. Asylum,CAM)")
     subs_parser.add_argument("--target", help="Archive target preset (used with --sweep or show-folder resolution)")
     subs_parser.add_argument("--sweep", nargs="?", const="", help="Inspect an existing library root (or configured target preset) for missing subtitles")
     subs_parser.add_argument("--metadata", help="Metadata JSON path supplying title/ids")
