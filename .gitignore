@@ -17,7 +17,6 @@ cookies.*.txt
 !.env.example
 .venv/
 .pytest_cache/
-
 # Subtitle subsystem local secrets and runtime artifacts
 *.cookies
 secrets/
