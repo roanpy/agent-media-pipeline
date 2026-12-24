@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 SKILL_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = SKILL_DIR / ".runtime"
 DEFAULT_CONFIG_FILE = SKILL_DIR / "config.json"
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 CONFIG_SCHEMA_VERSION = 1
 USER_AGENT = f"agent-media-pipeline/{VERSION}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".mpg", ".mpeg", ".ts", ".m2ts", ".vob", ".rm", ".rmvb", ".3gp"}
@@ -4661,102 +4661,122 @@ def subs_rhythm_anchor_offset(candidate: list[tuple[float, float]], reference: l
     return best_offset
 
 
-def subs_segmented_offsets(candidate: list[tuple[float, float]], reference: list[tuple[float, float]], duration: float, segments: int = 5) -> dict:
-    cand_starts = sorted(p[0] for p in candidate)
+def subs_segmented_offsets(candidate: list[tuple[float, float]], reference: list[tuple[float, float]], duration: float, segments: int = 25) -> dict:
+    """Non-recursive local (rate, offset) search at anchors: handles merged cues, sign prompts, FPS drift and cuts."""
     import bisect
 
-    out = {
-        "issue": None, "appliedOffset": 0.0, "summaryOffsets": {}, "supports": {}, "driftRatio": 0.0,
-    }
-    seed_offset = subs_rhythm_anchor_offset(candidate, reference, duration)
-    if seed_offset is None:
+    out = {"issue": None, "appliedOffset": 0.0, "summaryOffsets": {}, "supports": {}, "driftRatio": 0.0}
+    cand_starts = sorted(p[0] for p in candidate)
+    if not cand_starts or len(reference) < 12 or duration <= 60:
         out["issue"] = "offset_unreliable"
         return out
 
-    # Sequential tracking with bounded local search (+-3.5s) and rate-aware step.
-    track: list[tuple[float, float]] = []
-    current_offset = seed_offset
-    step_detected = False
-    misses = 0
-    ref_items = [(idx, s, e) for idx, (s, e) in enumerate(reference) if 8 <= s <= duration - 8]
-    for pos, (ref_idx, rs, _re) in enumerate(ref_items):
-        lo = bisect.bisect_left(cand_starts, rs + current_offset - 3.5)
-        hi = bisect.bisect_right(cand_starts, rs + current_offset + 3.5)
-        if lo < hi:
-            observed = min((cand_starts[k] - rs for k in range(lo, hi)), key=lambda v: abs(v - current_offset))
-            current_offset = current_offset * 0.5 + observed * 0.5
-            track.append((rs, current_offset))
-            misses = 0
-        else:
-            misses += 1
-            if misses >= 4:
-                # Check for a persistent jump to another offset (edition cut difference).
-                nl = bisect.bisect_left(cand_starts, rs + current_offset - 120)
-                nh = bisect.bisect_right(cand_starts, rs + current_offset + 120)
-                cand_deltas = [cand_starts[k] - rs for k in range(nl, nh)]
-                future_rs = [item[1] for item in ref_items[pos:pos + 8]]
-                for new_off in cand_deltas:
-                    if abs(new_off - current_offset) < 4.0:
+    lo_t = max(20.0, duration * 0.04)
+    hi_t = min(duration - 30.0, duration * 0.92)
+    count = max(9, segments)
+    if hi_t <= lo_t:
+        lo_t, hi_t = 10.0, max(30.0, duration * 0.85)
+    anchors = [lo_t + (hi_t - lo_t) * i / max(1, count - 1) for i in range(count)]
+    half_win = min(40.0, max(22.0, duration * 0.02))
+    rates = [1.0 + k * 0.001 for k in range(-60, 61, 4)]
+
+    samples: list[tuple[float, float, float]] = []
+    for t_ref in anchors:
+        win_ref = [(s, e) for s, e in reference if abs((s + e) / 2.0 - t_ref) <= half_win]
+        if len(win_ref) < 6:
+            continue
+        best = None
+        for rate in rates:
+            hist: dict[int, int] = {}
+            for rs, _re in win_ref:
+                pred = t_ref + rate * (rs - t_ref)
+                for cs in cand_starts:
+                    d = cs - pred
+                    if abs(d) > 115.0:
                         continue
-                    hits = 0
-                    for frs in future_rs:
-                        fl = bisect.bisect_left(cand_starts, frs + new_off - 1.6)
-                        fh = bisect.bisect_right(cand_starts, frs + new_off + 1.6)
-                        if fl < fh:
-                            hits += 1
-                    if hits >= 4:
-                        step_detected = True
-                        break
-                if step_detected:
-                    break
-    if step_detected:
-        out["issue"] = "version_mismatch"
-        out["correlations"] = {"trackedPoints": float(len(track)), "step": 1.0}
-        out["summaryOffsets"] = {
-            label: round(sorted(off for t, off in track if cond(t))[len([1 for t, _o in track if cond(t)]) // 2], 3)
-            for label, cond in (
-                ("head", lambda t: t < duration / 3),
-                ("middle", lambda t: duration / 3 <= t < 2 * duration / 3),
-                ("tail", lambda t: t >= 2 * duration / 3),
-            ) if any(cond(t) for t, _o in track)
-        }
-        return out
-    if len(track) < max(8, len(ref_items) * 0.45):
+                    b = int(round(d / 0.4))
+                    hist[b] = hist.get(b, 0) + 1
+            for b in hist:
+                density = sum(hist.get(b + o, 0) for o in (-1, 0, 1))
+                key = (density, -abs(rate - 1.0), -abs(b))
+                if best is None or key > best[0]:
+                    best = (key, rate, b * 0.4)
+        if best is None:
+            continue
+        _key, rate, off_est = best
+        residuals = []
+        for rs, _re in win_ref:
+            pred = t_ref + rate * (rs - t_ref) + off_est
+            blo = bisect.bisect_left(cand_starts, pred - 1.6)
+            bhi = bisect.bisect_right(cand_starts, pred + 1.6)
+            if blo < bhi:
+                cs = min((cand_starts[k] for k in range(blo, bhi)), key=lambda x: abs(x - pred))
+                residuals.append(cs - rs)
+        if not residuals:
+            continue
+        residuals.sort()
+        med_off = residuals[len(residuals) // 2]
+        support = len(residuals) / len(win_ref)
+        if support >= 0.5:
+            samples.append((t_ref, med_off, support))
+
+    out["supports"] = {"reliableAnchors": len(samples), "totalAnchors": len(anchors)}
+    if len(samples) < 4:
         out["issue"] = "offset_unreliable"
         return out
 
-    # Robust Theil-Sen slope and MAD on tracked offsets.
-    sample_pts = track[::max(1, len(track) // 90)]
-    slopes = []
-    for i in range(len(sample_pts)):
-        for j in range(i + 1, len(sample_pts)):
-            dt = sample_pts[j][0] - sample_pts[i][0]
-            if dt >= duration * 0.08:
-                slopes.append((sample_pts[j][1] - sample_pts[i][1]) / dt)
-    slope = sorted(slopes)[len(slopes) // 2] if slopes else 0.0
-    residuals = sorted(off - slope * t for t, off in sample_pts)
-    center_res = residuals[len(residuals) // 2]
-    deviations = sorted(abs(off - slope * t - center_res) for t, off in sample_pts)
-    mad = deviations[len(deviations) // 2]
-    mean_t = sum(t for t, _off in sample_pts) / len(sample_pts)
-    offset_at_mean = center_res + slope * mean_t
     out["summaryOffsets"] = {
-        label: round(sorted(off for t, off in track if cond(t))[len([1 for t, _o in track if cond(t)]) // 2], 3)
+        label: round(sorted(off for t, off, _s in samples if cond(t))[len([1 for t, _o, _s in samples if cond(t)]) // 2], 3)
         for label, cond in (
             ("head", lambda t: t < duration / 3),
             ("middle", lambda t: duration / 3 <= t < 2 * duration / 3),
             ("tail", lambda t: t >= 2 * duration / 3),
-        ) if any(cond(t) for t, _o in track)
+        ) if any(cond(t) for t, _o, _s in samples)
     }
-    out["correlations"] = {"trackedPoints": float(len(track))}
+
+    ordered = sorted(samples, key=lambda item: item[0])
+    seg_n = max(2, len(ordered) // 4)
+    early_vals = sorted(off for _t, off, _s in ordered[:seg_n])
+    late_vals = sorted(off for _t, off, _s in ordered[-seg_n:])
+    early_med = early_vals[len(early_vals) // 2]
+    late_med = late_vals[len(late_vals) // 2]
+
+    # Fit robust line through anchor offsets to classify linear drift vs step cut vs constant.
+    pts = [(t, off) for t, off, _s in samples]
+    slopes = []
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            dt = pts[j][0] - pts[i][0]
+            if dt >= duration * 0.2:
+                slopes.append((pts[j][1] - pts[i][1]) / dt)
+    slope = sorted(slopes)[len(slopes) // 2] if slopes else 0.0
+    residuals = sorted(off - slope * t for t, off in pts)
+    center_res = residuals[len(residuals) // 2]
+    mad = sorted(abs(off - slope * t - center_res) for t, off in pts)[len(pts) // 2]
     out["driftRatio"] = round(slope, 6)
-    if abs(slope) < 0.0008 and mad <= 0.75:
-        out["appliedOffset"] = round(-offset_at_mean, 3) or 0.0
-        return out
-    if 0.0008 <= abs(slope) <= 0.08 and mad <= max(0.8, abs(slope) * duration * 0.1):
+
+    # FPS drift: steady slope and residuals fit the line tightly.
+    if abs(slope) >= 0.0008 and abs(slope) <= 0.08 and mad <= max(0.6, abs(slope) * duration * 0.08):
         out["issue"] = "linear_drift"
         return out
-    out["issue"] = "version_mismatch"
+
+    # Cut mismatch: large persistent jump between head and tail segments not explained by a straight ramp.
+    if abs(late_med - early_med) > 5.0 and mad > max(1.5, abs(slope) * duration * 0.12):
+        out["issue"] = "version_mismatch"
+        return out
+
+    # Constant offset or zero offset with prompt-cue outliers.
+    sorted_offs = sorted(off for _t, off, _s in samples)
+    mid_band = sorted_offs[len(sorted_offs) // 4: max(len(sorted_offs) // 4 + 1, len(sorted_offs) * 3 // 4)]
+    median_off = mid_band[len(mid_band) // 2]
+    seg_vals = list(out["summaryOffsets"].values())
+    if len(seg_vals) == 3 and max(seg_vals) - min(seg_vals) > 8.0:
+        # Only reject if three segments truly disagree (not just one outlier segment).
+        if mad > 3.0:
+            out["issue"] = "version_mismatch"
+            return out
+    if abs(median_off) > 0.5:
+        out["appliedOffset"] = round(-median_off, 3) or 0.0
     return out
 
 
@@ -4808,18 +4828,23 @@ def subs_quality_report(candidate_cues: list[dict], reference_cues: list[dict] |
         issues.append(f"dialogue_span_too_short:{coverage:.3f}")
     elif is_mt and reference_seconds <= 0 and duration > 0 and dialogue_seconds / duration < 0.12:
         issues.append("mt_dialogue_span_too_short")
-    max_end_delta = float(settings.get("maxEndDeltaSeconds", 90.0))
-    if end_delta > max_end_delta or (duration > 300 and first_start > duration * 0.5):
+    max_end_delta = max(float(settings.get("maxEndDeltaSeconds", 90.0)), 90.0, duration * float(settings.get("maxEndDeltaRatio", 0.04)))
+    high_conf_complete = coverage >= 0.95 and cjk_ratio >= 0.9 and duration > 0 and end_delta <= duration * 0.05
+    if not high_conf_complete and (end_delta > max_end_delta or (duration > 300 and first_start > duration * 0.5)):
         issues.append(f"end_delta_exceeded:{end_delta:.1f}")
-    return {
+    result = {
         "cjkRatio": round(cjk_ratio, 4),
         "chineseLineCount": chinese_lines,
         "coverageRatio": round(coverage, 4) if coverage is not None else 0.0,
         "coverageBasis": coverage_basis,
         "endDeltaSeconds": round(end_delta, 2),
+        "endDeltaToleranceSeconds": round(max_end_delta, 2),
         "passed": not issues,
         "issues": issues,
     }
+    if not issues and end_delta > float(settings.get("maxEndDeltaSeconds", 90.0)):
+        result["endDeltaWarning"] = f"片尾字幕提前结束 {end_delta:.1f}s（片尾无对白/滚动片尾容差内，判完整）"
+    return result
 
 
 def subs_default_ass_header(settings: dict, title: str, play_res: tuple[int, int] | None = None) -> str:
@@ -6144,7 +6169,8 @@ def subs_existing_decision(config: dict, video_path: Path, inventory: dict, sett
         if cjk_ratio < float(settings.get("cjkRatioMin", 0.6)) or chinese_lines < 3:
             return False, None
         last_end = max((c["end"] for c in cues), default=0.0)
-        if duration > 0 and abs(duration - last_end) > float(settings.get("maxEndDeltaSeconds", 90.0)):
+        end_tolerance = max(float(settings.get("maxEndDeltaSeconds", 90.0)), duration * float(settings.get("maxEndDeltaRatio", 0.05)))
+        if duration > 0 and abs(duration - last_end) > end_tolerance:
             return False, None
         ref_cues = get_reference_cues()
         report = subs_quality_report(cues, ref_cues, duration, settings, is_mt=False)

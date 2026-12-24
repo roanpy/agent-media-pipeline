@@ -2089,6 +2089,54 @@ def assert_subs_contract(root: Path):
         # sweep report summaryText exists
         assert "summaryText" in rep_res["report"] and "字幕巡检" in rep_res["report"]["summaryText"]
 
+        # --- Blocker regressions reported by OpenClaw (v0.6.4) ---
+        # 1) Rolling credits: subtitle ends 135s before end of a 7728s movie -> complete (proportional tolerance).
+        settings_ec = module.default_subs_config()
+        dur_ec = 7727.968
+        step_ec = (dur_ec - 150.0) / 1750.0
+        ref_ec = [{"start": 10.0 + i * step_ec, "end": 11.6 + i * step_ec, "text": f"Reference line {i}"} for i in range(1750)]
+        cand_ec = [{"start": 10.0 + i * step_ec, "end": 11.6 + i * step_ec, "text": f"这是第{i}句官方中文对白字幕内容。"} for i in range(1750) if (10.0 + i * step_ec) < (dur_ec - 135.3)]
+        q_ec = module.subs_quality_report(cand_ec, [], dur_ec, settings_ec)
+        assert q_ec["passed"] and q_ec.get("endDeltaWarning") and q_ec["endDeltaSeconds"] > 130, q_ec
+        q_ec_ref = module.subs_quality_report(cand_ec, ref_ec, dur_ec, settings_ec)
+        assert q_ec_ref["passed"] and q_ec_ref["coverageRatio"] >= 0.95, q_ec_ref
+
+        # 2) Prompt/sign cues + merged dialogue with 0 global offset -> NO version_mismatch.
+        import random as _rnd
+        rng_tl = _rnd.Random(42)
+        ref_zero, cand_zero = [], []
+        t_cur = 12.0
+        idx_c = 0
+        while t_cur < 5250:
+            d = rng_tl.uniform(1.2, 3.8)
+            ref_zero.append({"start": t_cur, "end": t_cur + d, "text": f"English reference dialogue at {t_cur:.1f}"})
+            # Simulate Chinese having merged dialogues (skip every 11th) + occasional inserted sign prompt lines
+            if idx_c % 11 != 5:
+                body = f"第{idx_c}句中文翻译对白，内容连贯自然贴近原片。"
+                cand_zero.append({"start": t_cur + rng_tl.uniform(-0.05, 0.05), "end": t_cur + d + rng_tl.uniform(-0.05, 0.05), "text": body})
+            elif idx_c % 22 == 5:
+                # sign prompt line shifted slightly / not strictly aligned, plus back-to-back clustered prompts
+                for k in range(3):
+                    cand_zero.append({"start": t_cur + 0.5 + k * 2.3, "end": t_cur + 2.0 + k * 2.3, "text": "（百老汇街景提示）"})
+            t_cur += d + rng_tl.uniform(0.4, 2.2)
+            idx_c += 1
+        cand_zero.sort(key=lambda c: c["start"])
+        tl_zero = module.subs_check_timeline(cand_zero, ref_zero, 5286.379, module.default_subs_config())
+        assert tl_zero["timelineIssue"] is None and abs(tl_zero["appliedOffsetSeconds"]) < 1.5, tl_zero
+
+        # 3) Genuine edition mismatch (tail offset +45s persistent from 45% of runtime) -> still version_mismatch.
+        rng_tl2 = _rnd.Random(43)
+        ref_cut, cand_cut = [], []
+        t_c2 = 15.0
+        while t_c2 < 5250:
+            d = rng_tl2.uniform(1.4, 4.0)
+            ref_cut.append({"start": t_c2, "end": t_c2 + d, "text": f"Dialogue {t_c2:.1f} reference audio"})
+            off_c = 0.0 if t_c2 < 5286.379 * 0.45 else 45.0
+            cand_cut.append({"start": t_c2 + off_c, "end": t_c2 + d + off_c, "text": "这段中文字幕对应错版的片源偏移内容测试。"})
+            t_c2 += d + rng_tl2.uniform(0.4, 2.4)
+        tl_cut = module.subs_check_timeline(cand_cut, ref_cut, 5286.379, module.default_subs_config())
+        assert tl_cut["timelineIssue"] == "version_mismatch", tl_cut
+
         # SubDL native adapter test (stubbed): verifies api_key, relative URL prefixing with dl host, language CN->zh-CN, IMDb param, ai flag.
         subdl_seen = []
 
@@ -2508,7 +2556,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="media-downloader-test.") as temp:
         root = Path(temp)
         version = run([sys.executable, str(SCRIPT), "--version"])
-        assert version.stdout.strip() == "Agent Media Pipeline 0.6.3 (config schema 1)"
+        assert version.stdout.strip() == "Agent Media Pipeline 0.6.4 (config schema 1)"
         assert_subs_contract(root)
         root_help = run([sys.executable, str(SCRIPT), "--help"]).stdout
         for command_help in ("List configured defaults", "Show all tasks", "Stop matching owned", "Check tools"):
@@ -2993,7 +3041,7 @@ def main():
             (root / "movie").rmdir()
             doctor = run([sys.executable, str(SCRIPT), "doctor"], env=env)
             doctor_payload = json.loads(doctor.stdout)
-            assert doctor_payload["version"] == "0.6.3"
+            assert doctor_payload["version"] == "0.6.4"
             assert doctor_payload["configSchemaVersion"] == 1
             checks = {item["name"]: item["status"] for item in doctor_payload["checks"]}
             assert checks["work:base"] == "ok"
@@ -3131,7 +3179,7 @@ def main():
             delivery_command = [sys.executable, str(SCRIPT), "ingest", "交付电影", delivery_url, "--type", "movie", "--year", "2026", "--no-transcode", "--no-archive", "--offline"]
             delivery_plan = json.loads(run([*delivery_command, "--dry-run"], env=delivery_env).stdout)
             assert delivery_plan["downloadRetries"] == 3
-            assert delivery_plan["version"] == "0.6.3" and delivery_plan["configSchemaVersion"] == 1
+            assert delivery_plan["version"] == "0.6.4" and delivery_plan["configSchemaVersion"] == 1
             # Read the private source once: identity and acquisition must use the same snapshot.
             private_source = root / "single-read-source.txt"
             private_source.write_text(delivery_url, encoding="utf-8")
